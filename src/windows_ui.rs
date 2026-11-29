@@ -636,7 +636,7 @@ pub struct UpdateInfo {
 #[cfg(windows)]
 const APPLICATION_VERSION: &str = match option_env!("CARGO_PKG_VERSION") {
     Some(version) => version,
-    None => "0.7.2",
+    None => "0.7.3",
 };
 
 pub struct UiUpdates {
@@ -876,6 +876,15 @@ mod win {
     const C_ABOUT: usize = 304;
     const C_UPDATE: usize = 305;
     const C_PAGE_SCROLL: usize = 306;
+    const C_NAV_DIAGNOSTICS: usize = 307;
+    const PAGE_OVERVIEW: u8 = 1;
+    const PAGE_SETTINGS: u8 = 2;
+    const PAGE_DIAGNOSTICS: u8 = 3;
+    const PAGE_NAVIGATION: [(u8, usize, &str); 3] = [
+        (PAGE_OVERVIEW, C_NAV_OVERVIEW, "连接概览"),
+        (PAGE_DIAGNOSTICS, C_NAV_DIAGNOSTICS, "连接诊断"),
+        (PAGE_SETTINGS, C_NAV_SETTINGS, "认证设置"),
+    ];
     const M_CHECK: usize = 201;
     const M_SETTINGS: usize = 202;
     const M_OPEN: usize = 203;
@@ -895,7 +904,8 @@ mod win {
     const CONTENT_HEIGHT: i32 = 600;
     const COMPACT_OVERVIEW_HEIGHT: i32 = 360;
     const COMPACT_OVERVIEW_SHIFT: i32 = 32;
-    const DIAGNOSTICS_TOP: i32 = 320;
+    const OVERVIEW_NETWORK_TOP: i32 = 320;
+    const DIAGNOSTICS_TOP: i32 = 128;
     const RECOVERY_REPORT_HEIGHT: i32 = 156;
     const NETWORK_FIELD_ROW_HEIGHT: i32 = 24;
     const ADAPTER_COMBO_WIDTH: i32 = 220;
@@ -1640,7 +1650,7 @@ mod win {
     static mut SCROLL_HOVERED: bool = false;
     static mut SCROLL_ALWAYS_VISIBLE: bool = false;
     static mut SCROLL_REVEALED_UNTIL: Option<Instant> = None;
-    static mut ACTIVE_PAGE: u8 = 1;
+    static mut ACTIVE_PAGE: u8 = PAGE_OVERVIEW;
     static mut BUILD_PAGE: u8 = 0;
     static mut HOVERED_BUTTON: Handle = 0;
     static mut HERO_EXTRA: i32 = 0;
@@ -1858,17 +1868,13 @@ mod win {
             null(),
         );
         if child != 0 {
-            let font = if id == C_TITLE || id == C_SETTINGS_TITLE {
+            let font = if matches!(id, C_TITLE | C_SETTINGS_TITLE | C_DIAGNOSTICS_TITLE) {
                 TITLE_FONT
             } else if id == C_STATUS_HEAD {
                 HERO_FONT
             } else if matches!(
                 id,
-                C_SECTION
-                    | C_FORM_NETWORK
-                    | C_FORM_ACCOUNT
-                    | C_FORM_AUTOMATION
-                    | C_DIAGNOSTICS_TITLE
+                C_SECTION | C_FORM_NETWORK | C_FORM_ACCOUNT | C_FORM_AUTOMATION
             ) {
                 SECTION_FONT
             } else if matches!(
@@ -2216,51 +2222,21 @@ mod win {
         NETWORK_TEXT_HEIGHT = measured_height(h, &text(h, C_NETWORK_VALUE), UI_FONT, 496).max(28);
         NETWORK_DETAIL_HEIGHT =
             measured_height(h, &text(h, C_NETWORK_DESC), SMALL_FONT, 496).max(20);
-        let diagnostics_y = DIAGNOSTICS_TOP + HERO_EXTRA;
-        let summary_height = DIAGNOSTICS_SUMMARY_HEIGHT;
-        let summary_y = place_recovery_rows(h, diagnostics_y + 48);
-        let actions_y = summary_y + summary_height + 12;
-        let feedback = text(h, C_DIAGNOSTICS_FEEDBACK);
-        let feedback_height = measured_height(h, &feedback, SMALL_FONT, 496);
-        let feedback_y = actions_y + 46;
-        let report_y = feedback_y
-            + if feedback_height > 0 {
-                feedback_height + 8
-            } else {
-                0
-            };
-        let history_open = app().is_some_and(|app| app.history_open.get());
-        let diagnostics_end = if history_open {
-            report_y + RECOVERY_REPORT_HEIGHT + 16
-        } else if feedback_height > 0 {
-            feedback_y + feedback_height + 16
-        } else {
-            actions_y + 56
-        };
-        DIAGNOSTICS_HEIGHT = diagnostics_end - diagnostics_y;
-        let network_y = diagnostics_end + 16;
+        let network_y = OVERVIEW_NETWORK_TOP + HERO_EXTRA;
         let network_height = 76 + NETWORK_TEXT_HEIGHT + NETWORK_DETAIL_HEIGHT;
         set_control_bounds(C_STATUS, 216, 180, 496, status_height);
-        set_control_bounds(M_CHECK, 192, 256 + HERO_EXTRA, 144, 40);
-        set_control_bounds(M_OPEN, 352, 256 + HERO_EXTRA, 176, 40);
-        set_control_bounds(M_CHECK_EXTERNAL, 544, 256 + HERO_EXTRA, 152, 40);
-        set_control_bounds(C_DIAGNOSTICS_TITLE, 216, diagnostics_y + 18, 496, 24);
-        set_control_bounds(C_DIAGNOSTICS_SUMMARY, 216, summary_y, 496, summary_height);
-        set_control_bounds(C_DIAGNOSTICS_HISTORY, 216, actions_y, 148, 36);
-        set_control_bounds(C_DIAGNOSTICS_COPY, 376, actions_y, 116, 36);
+        let (check_width, portal_width) = if PANEL_WIDTH.content_span(544) < 336 {
+            (264, 264)
+        } else {
+            (144, 176)
+        };
+        set_control_bounds(M_CHECK, 192, 256 + HERO_EXTRA, check_width, 40);
         set_control_bounds(
-            C_DIAGNOSTICS_FEEDBACK,
-            216,
-            feedback_y,
-            496,
-            feedback_height,
-        );
-        set_control_bounds(
-            C_DIAGNOSTICS_REPORT,
-            216,
-            report_y,
-            496,
-            RECOVERY_REPORT_HEIGHT,
+            M_OPEN,
+            208 + check_width,
+            256 + HERO_EXTRA,
+            portal_width,
+            40,
         );
         set_control_bounds(C_NETWORK_LABEL, 216, network_y + 20, 496, 20);
         set_control_bounds(
@@ -2296,7 +2272,7 @@ mod win {
             };
         let footer_height = measured_height(h, &text(h, C_FOOTER), SMALL_FONT, 544).max(44);
         set_control_bounds(C_FOOTER, 192, footer_y, 544, footer_height);
-        OVERVIEW_HEIGHT = CONTENT_HEIGHT.max(footer_y + footer_height + 24);
+        OVERVIEW_HEIGHT = footer_y + footer_height + 24;
         layout_controls(h);
         // Keep complete native EDIT lines, with scrolling for unusually long errors.
         let status_control = GetDlgItem(h, C_STATUS as i32);
@@ -2329,10 +2305,66 @@ mod win {
         } else {
             ShowScrollBar(status_control, 1, 0);
         }
+        configure_scroll(h);
+    }
+
+    unsafe fn update_diagnostics_layout(h: Handle) {
+        let summary_y = place_recovery_rows(h, DIAGNOSTICS_TOP + 24);
+        let summary_height = DIAGNOSTICS_SUMMARY_HEIGHT;
+        let actions_y = summary_y + summary_height + 16;
+        let feedback = text(h, C_DIAGNOSTICS_FEEDBACK);
+        let feedback_height = measured_height(h, &feedback, SMALL_FONT, 496);
+        let feedback_y = actions_y + 48;
+        let report_y = feedback_y
+            + if feedback_height > 0 {
+                feedback_height + 8
+            } else {
+                0
+            };
+        let history_open = app().is_some_and(|app| app.history_open.get());
+        let bottom = if history_open {
+            report_y + RECOVERY_REPORT_HEIGHT
+        } else if feedback_height > 0 {
+            feedback_y + feedback_height
+        } else {
+            actions_y + 36
+        };
+        DIAGNOSTICS_HEIGHT = bottom + 24 - DIAGNOSTICS_TOP;
+        let (history_width, copy_width, external_width) = if PANEL_WIDTH.content_span(496) < 336 {
+            (240, 240, 544)
+        } else {
+            (148, 116, 144)
+        };
+        set_control_bounds(M_CHECK_EXTERNAL, 192, 72, external_width, 40);
+        set_control_bounds(C_DIAGNOSTICS_SUMMARY, 216, summary_y, 496, summary_height);
+        set_control_bounds(C_DIAGNOSTICS_HISTORY, 216, actions_y, history_width, 36);
+        set_control_bounds(
+            C_DIAGNOSTICS_COPY,
+            232 + history_width,
+            actions_y,
+            copy_width,
+            36,
+        );
+        set_control_bounds(
+            C_DIAGNOSTICS_FEEDBACK,
+            216,
+            feedback_y,
+            496,
+            feedback_height,
+        );
+        set_control_bounds(
+            C_DIAGNOSTICS_REPORT,
+            216,
+            report_y,
+            496,
+            RECOVERY_REPORT_HEIGHT,
+        );
+        layout_controls(h);
         if history_open {
             fit_history_report(GetDlgItem(h, C_DIAGNOSTICS_REPORT as i32));
         }
         configure_scroll(h);
+        InvalidateRect(h, null(), 1);
     }
 
     unsafe fn fit_history_report(control: Handle) {
@@ -2430,12 +2462,15 @@ mod win {
         ((client.bottom as i64 * 96) / UI_DPI as i64) as i32
     }
     unsafe fn content_height(h: Handle) -> i32 {
-        if ACTIVE_PAGE == 2 {
-            ANALYTICS_TOP + analytics_card_height() + 24 + settings_analytics_shift()
-        } else if viewport_height(h) < COMPACT_OVERVIEW_HEIGHT {
-            OVERVIEW_HEIGHT - COMPACT_OVERVIEW_SHIFT
-        } else {
-            OVERVIEW_HEIGHT
+        match ACTIVE_PAGE {
+            PAGE_SETTINGS => {
+                ANALYTICS_TOP + analytics_card_height() + 24 + settings_analytics_shift()
+            }
+            PAGE_DIAGNOSTICS => DIAGNOSTICS_TOP + DIAGNOSTICS_HEIGHT + 24,
+            _ if viewport_height(h) < COMPACT_OVERVIEW_HEIGHT => {
+                OVERVIEW_HEIGHT - COMPACT_OVERVIEW_SHIFT
+            }
+            _ => OVERVIEW_HEIGHT,
         }
     }
     unsafe fn analytics_card_height() -> i32 {
@@ -2444,14 +2479,22 @@ mod win {
     unsafe fn settings_analytics_shift() -> i32 {
         form_feedback_shift(ANALYTICS_TOP) + preceding_form_expansion(ANALYTICS_TOP)
     }
-    const SIDEBAR_CARD_MIN_HEIGHT: i32 = 368;
+    const SIDEBAR_CARD_MIN_HEIGHT: i32 = 400;
+    fn active_navigation_id(page: u8) -> usize {
+        PAGE_NAVIGATION
+            .iter()
+            .find(|&&(target, _, _)| target == page)
+            .map_or(C_NAV_OVERVIEW, |&(_, id, _)| id)
+    }
     unsafe fn layout_controls(h: Handle) {
         let viewport_height = viewport_height(h);
         let compact_overview = viewport_height < COMPACT_OVERVIEW_HEIGHT;
         let history_open = app().is_some_and(|app| app.history_open.get());
-        let compact_sidebar = viewport_height < 328;
-        let footer_visible = viewport_height >= 208;
-        let split_footer = viewport_height < 272;
+        let compact_sidebar = viewport_height < 356;
+        let navigation_bottom = if compact_sidebar { 192 } else { 240 };
+        let footer_space = viewport_height - navigation_bottom - 8;
+        let footer_visible = footer_space >= 52;
+        let split_footer = footer_space < 108;
         let tall_footer = viewport_height >= SIDEBAR_CARD_MIN_HEIGHT;
         let footer_top = if split_footer {
             viewport_height - 52
@@ -2466,14 +2509,7 @@ mod win {
                 C_AUTHOR | C_UPDATE | C_ABOUT
             )
         {
-            SetFocus(GetDlgItem(
-                h,
-                if ACTIVE_PAGE == 2 {
-                    C_NAV_SETTINGS
-                } else {
-                    C_NAV_OVERVIEW
-                } as i32,
-            ));
+            SetFocus(GetDlgItem(h, active_navigation_id(ACTIVE_PAGE) as i32));
         }
         LAYOUT.with(|layout| {
             for item in layout.borrow().iter() {
@@ -2502,7 +2538,8 @@ mod win {
                 let offset = if item.page == 0 { 0 } else { SCROLL_OFFSET };
                 let (x, y, width, height) = match id {
                     C_NAV_OVERVIEW if compact_sidebar => (item.x, 88, item.w, 32),
-                    C_NAV_SETTINGS if compact_sidebar => (item.x, 124, item.w, 32),
+                    C_NAV_DIAGNOSTICS if compact_sidebar => (item.x, 124, item.w, 32),
+                    C_NAV_SETTINGS if compact_sidebar => (item.x, 160, item.w, 32),
                     C_AUTHOR if split_footer => (12, footer_top, 68, 24),
                     C_UPDATE if split_footer => (84, footer_top, 72, 24),
                     C_ABOUT if split_footer => (12, footer_top + 26, 144, 24),
@@ -2514,7 +2551,7 @@ mod win {
                     C_ABOUT => (12, footer_top + 72, 144, 24),
                     _ => (item.x, item.y, item.w, item.h),
                 };
-                let mut shift = if item.page == 2
+                let mut shift = if item.page == PAGE_SETTINGS
                     && !matches!(id, C_SETTINGS_TITLE | C_FORM_SUBTITLE | C_FORM_FEEDBACK)
                 {
                     form_feedback_shift(if id == C_ADAPTER_DETAIL { 88 } else { item.y })
@@ -2526,7 +2563,7 @@ mod win {
                 } else {
                     0
                 };
-                if item.page == 2 && item.y >= 368 && id != C_FORM_FEEDBACK {
+                if item.page == PAGE_SETTINGS && item.y >= 368 && id != C_FORM_FEEDBACK {
                     shift += FORM_WRAP.account;
                     shift += match id {
                         C_HTTP_HINT => FORM_WRAP.consent,
@@ -2541,7 +2578,7 @@ mod win {
                 if id == C_FORM_FEEDBACK {
                     shift += preceding_form_expansion(item.y);
                 }
-                if compact_overview && item.page == 1 && id != C_TITLE {
+                if compact_overview && item.page == PAGE_OVERVIEW && id != C_TITLE {
                     shift -= COMPACT_OVERVIEW_SHIFT;
                 }
                 let left = scale_for_dpi(PANEL_WIDTH.x(x), UI_DPI);
@@ -2579,40 +2616,39 @@ mod win {
         // A native button exposes its window text as its accessible name. Keep
         // the current page explicit for assistive technology as well as through
         // the painted selection indicator.
-        SetWindowTextW(
-            GetDlgItem(h, C_NAV_OVERVIEW as i32),
-            wide(if page == 1 {
-                "连接概览，当前页"
+        for (target, id, caption) in PAGE_NAVIGATION {
+            let label = if page == target {
+                format!("{caption}，当前页")
             } else {
-                "连接概览"
-            })
-            .as_ptr(),
-        );
-        SetWindowTextW(
-            GetDlgItem(h, C_NAV_SETTINGS as i32),
-            wide(if page == 2 {
-                "认证设置，当前页"
-            } else {
-                "认证设置"
-            })
-            .as_ptr(),
-        );
-        if page == 2 {
-            refresh_adapters(h);
-            if let Some(app) = app() {
-                refresh_analytics_consent(h, app);
+                caption.to_owned()
+            };
+            SetWindowTextW(GetDlgItem(h, id as i32), wide(&label).as_ptr());
+        }
+        match page {
+            PAGE_SETTINGS => {
+                refresh_adapters(h);
+                if let Some(app) = app() {
+                    refresh_analytics_consent(h, app);
+                }
             }
-        } else {
-            update_overview(h);
+            PAGE_DIAGNOSTICS => {
+                if let Some(app) = app() {
+                    refresh_diagnostics(h, app);
+                }
+                update_diagnostics_layout(h);
+            }
+            _ => update_overview(h),
         }
         scroll_to(h, 0);
         layout_controls(h);
         configure_scroll(h);
         if transfer {
-            SetFocus(GetDlgItem(
-                h,
-                if page == 2 { C_ADAPTER } else { M_CHECK } as i32,
-            ));
+            let first_action = match page {
+                PAGE_SETTINGS => C_ADAPTER,
+                PAGE_DIAGNOSTICS => M_CHECK_EXTERNAL,
+                _ => M_CHECK,
+            };
+            SetFocus(GetDlgItem(h, first_action as i32));
         }
     }
     unsafe fn open_panel(h: Handle, page: u8) {
@@ -2737,7 +2773,7 @@ mod win {
         configure_scroll(h);
     }
     unsafe fn update_overview(h: Handle) {
-        if ACTIVE_PAGE != 1 {
+        if ACTIVE_PAGE != PAGE_OVERVIEW {
             return;
         }
         if let Some(app) = app() {
@@ -2769,7 +2805,6 @@ mod win {
                 wide(&network_display_text(h, &network, UI_FONT, 496)).as_ptr(),
             );
             SetWindowTextW(GetDlgItem(h, C_NETWORK_DESC as i32), wide(&detail).as_ptr());
-            refresh_diagnostics(h, app);
             update_overview_layout(h);
             InvalidateRect(h, null(), 1);
         }
@@ -2875,7 +2910,7 @@ mod win {
             }
         }
         if focus_lost {
-            SetFocus(GetDlgItem(h, M_CHECK as i32));
+            SetFocus(GetDlgItem(h, M_CHECK_EXTERNAL as i32));
             ensure_focus_visible(h);
         }
         relayout
@@ -2895,7 +2930,7 @@ mod win {
         };
         match action {
             Action::ChooseAdapter | Action::Credentials => {
-                show_page(h, 2);
+                show_page(h, PAGE_SETTINGS);
                 let field = match action {
                     Action::Credentials => C_USER,
                     _ if slot == 1 => C_SECONDARY_ADAPTER,
@@ -2972,7 +3007,7 @@ mod win {
             GetDlgItem(h, C_DIAGNOSTICS_FEEDBACK as i32),
             wide(feedback).as_ptr(),
         );
-        update_overview_layout(h);
+        update_diagnostics_layout(h);
         ensure_focus_visible(h);
     }
     unsafe fn save_form(h: Handle) {
@@ -3085,7 +3120,7 @@ mod win {
                         GetDlgItem(h, C_OVERVIEW_HINT as i32),
                         wide("设置已保存。连接状态以最新检查结果为准。").as_ptr(),
                     );
-                    show_page(h, 1);
+                    show_page(h, PAGE_OVERVIEW);
                 }
                 Err(e) => report_settings_failure(h, app, &e),
             }
@@ -3423,12 +3458,7 @@ mod win {
             ShowWindow(bar, 5);
         } else {
             if GetFocus() == bar {
-                let nav = if ACTIVE_PAGE == 2 {
-                    C_NAV_SETTINGS
-                } else {
-                    C_NAV_OVERVIEW
-                };
-                SetFocus(GetDlgItem(h, nav as i32));
+                SetFocus(GetDlgItem(h, active_navigation_id(ACTIVE_PAGE) as i32));
             }
             SCROLL_HOVERED = false;
             SCROLL_REVEALED_UNTIL = None;
@@ -3483,7 +3513,7 @@ mod win {
         }
         if matches!(
             GetDlgCtrlID(focus) as usize,
-            C_NAV_OVERVIEW | C_NAV_SETTINGS | C_AUTHOR | C_UPDATE | C_ABOUT
+            C_NAV_OVERVIEW | C_NAV_DIAGNOSTICS | C_NAV_SETTINGS | C_AUTHOR | C_UPDATE | C_ABOUT
         ) {
             return;
         }
@@ -3516,7 +3546,7 @@ mod win {
             C_DIAGNOSTICS_REPORT
         } else if focus_id == C_DIAGNOSTICS_COPY && !text(h, C_DIAGNOSTICS_FEEDBACK).is_empty() {
             C_DIAGNOSTICS_FEEDBACK
-        } else if ACTIVE_PAGE == 2 && FORM_SHIFT > 0 && focus_id == FORM_ERROR_FIELD {
+        } else if ACTIVE_PAGE == PAGE_SETTINGS && FORM_SHIFT > 0 && focus_id == FORM_ERROR_FIELD {
             C_FORM_FEEDBACK
         } else {
             0
@@ -3636,7 +3666,7 @@ mod win {
             theme::TEXT_TERTIARY,
             0,
         );
-        if ACTIVE_PAGE == 1 {
+        if ACTIVE_PAGE == PAGE_OVERVIEW {
             let shift = if viewport_height(h) < COMPACT_OVERVIEW_HEIGHT {
                 COMPACT_OVERVIEW_SHIFT
             } else {
@@ -3649,20 +3679,23 @@ mod win {
                 theme::HERO,
                 theme::HERO,
             );
-            let y = DIAGNOSTICS_TOP + HERO_EXTRA - shift;
+            let y = OVERVIEW_NETWORK_TOP + HERO_EXTRA - shift;
             let network_height = 76 + NETWORK_TEXT_HEIGHT + NETWORK_DETAIL_HEIGHT;
-            for (top, height) in [
-                (y, DIAGNOSTICS_HEIGHT),
-                (y + DIAGNOSTICS_HEIGHT + 16, network_height),
-            ] {
-                rounded(
-                    dc,
-                    &dip_rect(192, top, 544, height, true),
-                    12,
-                    theme::SURFACE,
-                    theme::SURFACE_BORDER,
-                );
-            }
+            rounded(
+                dc,
+                &dip_rect(192, y, 544, network_height, true),
+                12,
+                theme::SURFACE,
+                theme::SURFACE_BORDER,
+            );
+        } else if ACTIVE_PAGE == PAGE_DIAGNOSTICS {
+            rounded(
+                dc,
+                &dip_rect(192, DIAGNOSTICS_TOP, 544, DIAGNOSTICS_HEIGHT, true),
+                12,
+                theme::SURFACE,
+                theme::SURFACE_BORDER,
+            );
         } else {
             for (y, height) in [(88, 96), (200, 152), (368, 152)] {
                 let shift = form_feedback_shift(y)
@@ -3838,11 +3871,14 @@ mod win {
     }
     unsafe fn draw_button(item: &DrawItem) {
         let id = item.control_id as usize;
-        let navigation = matches!(id, C_NAV_OVERVIEW | C_NAV_SETTINGS);
+        let navigation_caption = PAGE_NAVIGATION
+            .iter()
+            .find(|&&(_, button, _)| button == id)
+            .map(|&(_, _, caption)| caption);
+        let navigation = navigation_caption.is_some();
         let card = matches!(id, C_AUTHOR | C_UPDATE);
         let footer = card || id == C_ABOUT;
-        let selected = (id == C_NAV_OVERVIEW && ACTIVE_PAGE == 1)
-            || (id == C_NAV_SETTINGS && ACTIVE_PAGE == 2);
+        let selected = id == active_navigation_id(ACTIVE_PAGE);
         let primary = matches!(id, C_SAVE | M_CHECK);
         let tertiary = id == C_DELETE;
         let hover = HOVERED_BUTTON == item.item;
@@ -3984,6 +4020,20 @@ mod win {
                     icon_x + scale_for_dpi(13, UI_DPI),
                     icon_y + scale_for_dpi(5, UI_DPI),
                 );
+            } else if id == C_NAV_DIAGNOSTICS {
+                MoveToEx(
+                    item.dc,
+                    icon_x,
+                    icon_y + scale_for_dpi(9, UI_DPI),
+                    null_mut(),
+                );
+                for (x, y) in [(4, 9), (7, 4), (10, 12), (13, 7), (17, 7)] {
+                    LineTo(
+                        item.dc,
+                        icon_x + scale_for_dpi(x, UI_DPI),
+                        icon_y + scale_for_dpi(y, UI_DPI),
+                    );
+                }
             } else {
                 RoundRect(
                     item.dc,
@@ -4028,11 +4078,7 @@ mod win {
             let mut buf = [0u16; 128];
             let n = GetWindowTextW(item.item, buf.as_mut_ptr(), buf.len() as i32);
             let native_label = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-            let label = match id {
-                C_NAV_OVERVIEW => "连接概览",
-                C_NAV_SETTINGS => "认证设置",
-                _ => &native_label,
-            };
+            let label = navigation_caption.unwrap_or(&native_label);
             if footer {
                 bounds.left += scale_for_dpi(12, UI_DPI);
             }
@@ -4068,11 +4114,13 @@ mod win {
     unsafe extern "system" fn wndproc(h: Handle, m: u32, w: usize, l: isize) -> isize {
         match m {
             WM_SIZE => {
-                if ACTIVE_PAGE == 1 && app().is_some() {
-                    update_overview_layout(h);
-                } else {
-                    configure_scroll(h);
-                    layout_controls(h);
+                match (ACTIVE_PAGE, app().is_some()) {
+                    (PAGE_OVERVIEW, true) => update_overview_layout(h),
+                    (PAGE_DIAGNOSTICS, true) => update_diagnostics_layout(h),
+                    _ => {
+                        configure_scroll(h);
+                        layout_controls(h);
+                    }
                 }
                 0
             }
@@ -4134,6 +4182,7 @@ mod win {
                     C_SAVE
                         | C_DELETE
                         | C_NAV_OVERVIEW
+                        | C_NAV_DIAGNOSTICS
                         | C_NAV_SETTINGS
                         | C_AUTHOR
                         | C_UPDATE
@@ -4175,6 +4224,7 @@ mod win {
                     C_TITLE
                         | C_SUBTITLE
                         | C_SETTINGS_TITLE
+                        | C_DIAGNOSTICS_TITLE
                         | C_FORM_SUBTITLE
                         | C_FOOTER
                         | C_OVERVIEW_HINT
@@ -4249,10 +4299,10 @@ mod win {
                 if w == 1 {
                     refresh_status();
                     refresh_update_card(h);
-                    if ACTIVE_PAGE == 1 && IsWindowVisible(h) != 0 {
+                    if ACTIVE_PAGE == PAGE_DIAGNOSTICS && IsWindowVisible(h) != 0 {
                         if let Some(app) = app() {
                             if refresh_diagnostics(h, app) {
-                                update_overview_layout(h);
+                                update_diagnostics_layout(h);
                             }
                         }
                     }
@@ -4290,7 +4340,7 @@ mod win {
             }
             TRAY => {
                 match tray_action(w, l) {
-                    Some(TrayAction::Open) => open_panel(h, 1),
+                    Some(TrayAction::Open) => open_panel(h, PAGE_OVERVIEW),
                     Some(TrayAction::Menu { use_icon }) => menu(h, use_icon),
                     None => {}
                 }
@@ -4319,9 +4369,10 @@ mod win {
                     form_feedback(h, "", 0);
                 }
                 match id {
-                    C_NAV_OVERVIEW => show_page(h, 1),
-                    M_TRAY_PANEL => open_panel(h, 1),
-                    C_NAV_SETTINGS => show_page(h, 2),
+                    C_NAV_OVERVIEW => show_page(h, PAGE_OVERVIEW),
+                    C_NAV_DIAGNOSTICS => show_page(h, PAGE_DIAGNOSTICS),
+                    M_TRAY_PANEL => open_panel(h, PAGE_OVERVIEW),
+                    C_NAV_SETTINGS => show_page(h, PAGE_SETTINGS),
                     C_AUTHOR => {
                         if ShellExecuteW(
                             h,
@@ -4373,7 +4424,7 @@ mod win {
                         if let Some(app) = app() {
                             (app.diagnostics.check_external)();
                             if refresh_diagnostics(h, app) {
-                                update_overview_layout(h);
+                                update_diagnostics_layout(h);
                             }
                         }
                     }
@@ -4391,7 +4442,7 @@ mod win {
                                 wide(label).as_ptr(),
                             );
                             refresh_diagnostics(h, app);
-                            update_overview_layout(h);
+                            update_diagnostics_layout(h);
                             ensure_focus_visible(h);
                         }
                     }
@@ -4404,10 +4455,10 @@ mod win {
                         run_recovery_action(h, id);
                     }
                     M_SETTINGS => {
-                        open_panel(h, 2);
+                        open_panel(h, PAGE_SETTINGS);
                     }
                     M_ANALYTICS => {
-                        open_panel(h, 2);
+                        open_panel(h, PAGE_SETTINGS);
                         scroll_to(h, i32::MAX);
                         SetFocus(GetDlgItem(h, C_ANALYTICS as i32));
                     }
@@ -4553,28 +4604,19 @@ mod win {
             HERO_FONT = make_font(theme::CONNECTION_TITLE_SIZE, 600);
             let button_style = if HIGH_CONTRAST { 0 } else { 0xb };
             BUILD_PAGE = 0;
-            control(
-                h,
-                "BUTTON",
-                "连接概览",
-                WS_TABSTOP | button_style,
-                12,
-                104,
-                144,
-                40,
-                C_NAV_OVERVIEW,
-            );
-            control(
-                h,
-                "BUTTON",
-                "认证设置",
-                WS_TABSTOP | button_style,
-                12,
-                152,
-                144,
-                40,
-                C_NAV_SETTINGS,
-            );
+            for (row, &(_, id, caption)) in PAGE_NAVIGATION.iter().enumerate() {
+                control(
+                    h,
+                    "BUTTON",
+                    caption,
+                    WS_TABSTOP | button_style,
+                    12,
+                    104 + row as i32 * 48,
+                    144,
+                    40,
+                    id,
+                );
+            }
             control(
                 h,
                 "BUTTON",
@@ -4608,7 +4650,7 @@ mod win {
                 24,
                 C_ABOUT,
             );
-            BUILD_PAGE = 1;
+            BUILD_PAGE = PAGE_OVERVIEW;
             control(h, "STATIC", "连接概览", 0, 192, 24, 544, 32, C_TITLE);
             control(
                 h,
@@ -4624,7 +4666,7 @@ mod win {
             control(
                 h,
                 "STATIC",
-                "当前连接",
+                "认证与拨号",
                 0,
                 216,
                 112,
@@ -4676,27 +4718,28 @@ mod win {
                 40,
                 M_OPEN,
             );
-            control(
-                h,
-                "BUTTON",
-                "检测外网",
-                WS_TABSTOP | button_style,
-                544,
-                256,
-                152,
-                40,
-                M_CHECK_EXTERNAL,
-            );
+            BUILD_PAGE = PAGE_DIAGNOSTICS;
             control(
                 h,
                 "STATIC",
                 "连接诊断",
                 0,
-                216,
-                338,
-                496,
+                192,
                 24,
+                544,
+                32,
                 C_DIAGNOSTICS_TITLE,
+            );
+            control(
+                h,
+                "BUTTON",
+                "检测外网",
+                WS_TABSTOP | button_style,
+                192,
+                72,
+                144,
+                40,
+                M_CHECK_EXTERNAL,
             );
             for slot in 0..C_RECOVERY_REASON.len() {
                 control(
@@ -4705,7 +4748,7 @@ mod win {
                     "",
                     0,
                     216,
-                    368,
+                    DIAGNOSTICS_TOP + 24,
                     496,
                     0,
                     C_RECOVERY_REASON[slot],
@@ -4716,7 +4759,7 @@ mod win {
                     "",
                     0,
                     216,
-                    392,
+                    DIAGNOSTICS_TOP + 24,
                     496,
                     0,
                     C_RECOVERY_COUNTDOWN[slot],
@@ -4727,7 +4770,7 @@ mod win {
                     "",
                     WS_TABSTOP | button_style,
                     544,
-                    368,
+                    DIAGNOSTICS_TOP + 24,
                     168,
                     0,
                     C_RECOVERY_ACTION[slot],
@@ -4739,7 +4782,7 @@ mod win {
                 "等待首次诊断。",
                 0,
                 216,
-                368,
+                DIAGNOSTICS_TOP + 24,
                 496,
                 20,
                 C_DIAGNOSTICS_SUMMARY,
@@ -4750,7 +4793,7 @@ mod win {
                 "查看恢复记录",
                 WS_TABSTOP | button_style,
                 216,
-                400,
+                188,
                 148,
                 36,
                 C_DIAGNOSTICS_HISTORY,
@@ -4761,23 +4804,24 @@ mod win {
                 "复制诊断",
                 WS_TABSTOP | button_style,
                 376,
-                400,
+                188,
                 116,
                 36,
                 C_DIAGNOSTICS_COPY,
             );
-            control(h, "STATIC", "", 0, 216, 446, 496, 0, C_DIAGNOSTICS_FEEDBACK);
+            control(h, "STATIC", "", 0, 216, 236, 496, 0, C_DIAGNOSTICS_FEEDBACK);
             control(
                 h,
                 "EDIT",
                 "",
                 WS_TABSTOP | 0x4 | 0x40 | 0x800 | 0x200000 | 0x800000,
                 216,
-                446,
+                236,
                 496,
                 RECOVERY_REPORT_HEIGHT,
                 C_DIAGNOSTICS_REPORT,
             );
+            BUILD_PAGE = PAGE_OVERVIEW;
             control(
                 h,
                 "STATIC",
@@ -4823,7 +4867,7 @@ mod win {
                 44,
                 C_FOOTER,
             );
-            BUILD_PAGE = 2;
+            BUILD_PAGE = PAGE_SETTINGS;
             control(
                 h,
                 "STATIC",
@@ -5120,12 +5164,13 @@ mod win {
                 wide(overview_footer(tray_available)).as_ptr(),
             );
             reset_form(h);
-            show_page(h, if first { 2 } else { 1 });
+            let initial_page = if first { PAGE_SETTINGS } else { PAGE_OVERVIEW };
+            show_page(h, initial_page);
             SetTimer(h, 1, 1000, null());
             refresh_status();
             refresh_update_card(h);
             if first || !tray_available || std::env::args().any(|arg| arg == "--show") {
-                open_panel(h, if first { 2 } else { 1 });
+                open_panel(h, initial_page);
             }
             let mut msg: Msg = zeroed();
             let mut last_focus = 0;

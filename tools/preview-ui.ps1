@@ -11,7 +11,7 @@ than the desktop so other applications and real account data are excluded.
 The matching preview PID is always closed, including on screenshot failure.
 #>
 param(
-    [ValidateSet('overview', 'settings', 'all')]
+    [ValidateSet('overview', 'diagnostics', 'settings', 'all')]
     [string]$Page = 'all',
     [ValidateSet(96, 120, 144, 192)]
     [int]$Dpi = 96,
@@ -353,17 +353,27 @@ public static class GuardianPreviewNative {
 '@
 }
 
+$pageNavigation = [ordered]@{overview = 301; diagnostics = 307; settings = 302}
+
 function Test-PreviewNavigation([IntPtr]$Window) {
     $report = [Collections.Generic.List[string]]::new()
-    foreach ($navigationPage in @('overview', 'settings')) {
-        $navId = if ($navigationPage -eq 'overview') { 301 } else { 302 }
+    foreach ($navigationPage in $pageNavigation.Keys) {
+        $navId = $pageNavigation[$navigationPage]
         $nav = [GuardianPreviewNative]::GetDlgItem($Window, $navId)
         [GuardianPreviewNative]::SendMessage($nav, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
         [GuardianPreviewNative]::PostMessage($Window, 0x28, $nav, [IntPtr]1) | Out-Null
         Start-Sleep -Milliseconds 100
         $ids = [Collections.Generic.List[int]]::new()
-        $allowed = if ($navigationPage -eq 'overview') { @(301,302,303,304,305,306,110,201,203,207,142,143) } else { @(301,302,303,304,305,306,101,135,102,103,104,105,106,107,138) }
-        for ($tab = 0; $tab -lt 20; $tab++) {
+        $content = switch ($navigationPage) {
+            'overview' { 110,201,203 }
+            'diagnostics' { 207,142,143 }
+            'settings' { 101,135,102,103,104,105,106,107,138 }
+        }
+        $shown = @(303,304,305,306,148,151 | Where-Object {
+            [GuardianPreviewNative]::IsWindowVisible([GuardianPreviewNative]::GetDlgItem($Window, $_))
+        })
+        $allowed = @(301,307,302) + $content + $shown
+        for ($tab = 0; $tab -lt ($allowed.Count + 2); $tab++) {
             $focus = [GuardianPreviewNative]::PreviewFocus($Window)
             if ($focus -eq [IntPtr]::Zero) { throw 'Preview does not expose background keyboard focus; no foreground activation was attempted.' }
             $id = [GuardianPreviewNative]::GetDlgCtrlID($focus)
@@ -379,10 +389,15 @@ function Test-PreviewNavigation([IntPtr]$Window) {
         if ($missing.Count -gt 0) {
             throw "Tab did not reach all controls on $navigationPage; missing: $($missing -join ', '). Observed: $($ids -join ', ')."
         }
+        $overviewPosition = $ids.IndexOf(301)
+        if (($ids[($overviewPosition + 1)] -ne 307) -or ($ids[($overviewPosition + 2)] -ne 302)) {
+            throw "Sidebar Tab order should be Overview, Connection Diagnostics, Settings. Observed: $($ids -join ', ')."
+        }
         $report.Add("$navigationPage Tab focus IDs: $($ids -join ', ')")
     }
     $settingsNav = [GuardianPreviewNative]::GetDlgItem($Window, 302)
     $overviewNav = [GuardianPreviewNative]::GetDlgItem($Window, 301)
+    $diagnosticsNav = [GuardianPreviewNative]::GetDlgItem($Window, 307)
     [GuardianPreviewNative]::SendMessage($settingsNav, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     $secondary = [GuardianPreviewNative]::GetDlgItem($Window, 135)
     $username = [GuardianPreviewNative]::GetDlgItem($Window, 102)
@@ -391,6 +406,7 @@ function Test-PreviewNavigation([IntPtr]$Window) {
     [GuardianPreviewNative]::SetControlText($password, 'fake-preview-draft-only') | Out-Null
     [GuardianPreviewNative]::SendMessage($secondary, 0x14e, [IntPtr]2, [IntPtr]::Zero) | Out-Null
     [GuardianPreviewNative]::SendMessage($overviewNav, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::SendMessage($diagnosticsNav, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     [GuardianPreviewNative]::SendMessage($settingsNav, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     if ([GuardianPreviewNative]::ReadControlText($username) -ne 'demo-edited') { throw 'Navigating between pages discarded the fake username edit.' }
     # Native password EDIT intentionally denies cross-process WM_GETTEXT;
@@ -401,7 +417,7 @@ function Test-PreviewNavigation([IntPtr]$Window) {
     [GuardianPreviewNative]::SendMessage($secondary, 0x14e, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     [GuardianPreviewNative]::SetControlText($username, 'demo-campus') | Out-Null
     [GuardianPreviewNative]::SetControlText($password, '') | Out-Null
-    $report.Add('Unsaved fake username, password, and second network survive settings -> overview -> settings.')
+    $report.Add('Unsaved fake username, password, and second network survive settings -> overview -> diagnostics -> settings.')
     $combo = [GuardianPreviewNative]::GetDlgItem($Window, 101)
     [GuardianPreviewNative]::SendMessage($combo, 0x14e, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     [GuardianPreviewNative]::SendMessage($combo, 0x100, [IntPtr]40, [IntPtr]::Zero) | Out-Null
@@ -1023,6 +1039,30 @@ function Test-PreviewAnalytics([IntPtr]$Window) {
 function Test-PreviewDiagnostics([IntPtr]$Window) {
     $overview = [GuardianPreviewNative]::GetDlgItem($Window, 301)
     [GuardianPreviewNative]::SendMessage($overview, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    foreach ($id in ((140..151) + 207)) {
+        $control = [GuardianPreviewNative]::GetDlgItem($Window, $id)
+        if ([GuardianPreviewNative]::IsWindowVisible($control)) {
+            throw "Diagnostic control $id appears in the connection overview."
+        }
+    }
+    $diagnostics = [GuardianPreviewNative]::GetDlgItem($Window, 307)
+    if ($diagnostics -eq [IntPtr]::Zero -or -not [GuardianPreviewNative]::IsWindowVisible($diagnostics)) {
+        throw 'Connection Diagnostics is missing from the sidebar.'
+    }
+    [GuardianPreviewNative]::SendMessage($diagnostics, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    foreach ($id in @(140,141,142,143,207)) {
+        if (-not [GuardianPreviewNative]::IsWindowVisible([GuardianPreviewNative]::GetDlgItem($Window, $id))) {
+            throw "Diagnostic control $id is missing from the diagnostic page."
+        }
+    }
+    foreach ($id in @(108,110,201,203)) {
+        if ([GuardianPreviewNative]::IsWindowVisible([GuardianPreviewNative]::GetDlgItem($Window, $id))) {
+            throw "Overview control $id appears on the diagnostic page."
+        }
+    }
+    if ((Read-PreviewControl $Window 140) -ne '连接诊断') {
+        throw 'The diagnostic page is missing its Connection Diagnostics heading.'
+    }
     $summary = Read-PreviewControl $Window 141
     foreach ($stage in @('网络接入', '校园网认证', '运营商拨号', 'IPv4 外网')) {
         if (-not $summary.Contains($stage)) { throw "Connection diagnostics do not expose the $stage stage." }
@@ -1074,18 +1114,20 @@ function Test-PreviewDiagnostics([IntPtr]$Window) {
     }
     [GuardianPreviewNative]::SendMessage($report, 0xb6, [IntPtr]::Zero, [IntPtr](-100)) | Out-Null
 
-    $capture = Join-Path $captureDir ("overview-diagnostics-$Dpi-$Status.png")
+    $capture = Join-Path $captureDir ("diagnostics-history-$Dpi-$Status.png")
     Save-PreviewWindow $Window $capture
     Write-Output $capture
     [GuardianPreviewNative]::SendMessage($toggle, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     if ([GuardianPreviewNative]::IsWindowVisible($report)) { throw 'Recovery history did not collapse.' }
-    'Connection diagnostics expose each stage, refresh the fake external result, support keyboard and scroll access to history, and acknowledge preview-safe copying.'
+    'The standalone page exposes each diagnostic stage, keeps diagnostics out of the overview, refreshes the fake external result, and supports keyboard/scroll access to history and preview-safe copying.'
 }
 
 function Test-PreviewOutageRecovery([IntPtr]$Window) {
+    $diagnostics = [GuardianPreviewNative]::GetDlgItem($Window, 307)
+    [GuardianPreviewNative]::SendMessage($diagnostics, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     $wifiReason = [GuardianPreviewNative]::GetDlgItem($Window, 146)
     if ($wifiReason -eq [IntPtr]::Zero -or -not [GuardianPreviewNative]::IsWindowVisible($wifiReason)) {
-        throw 'The connection overview has no visible actionable recovery row.'
+        throw 'The diagnostics page has no visible actionable recovery row.'
     }
     $wifiAction = [GuardianPreviewNative]::GetDlgItem($Window, 148)
     $ethernetAction = [GuardianPreviewNative]::GetDlgItem($Window, 151)
@@ -1099,11 +1141,10 @@ function Test-PreviewOutageRecovery([IntPtr]$Window) {
     }
 
     $settings = [GuardianPreviewNative]::GetDlgItem($Window, 302)
-    $overview = [GuardianPreviewNative]::GetDlgItem($Window, 301)
     $username = [GuardianPreviewNative]::GetDlgItem($Window, 102)
     [GuardianPreviewNative]::SendMessage($settings, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     [GuardianPreviewNative]::SetControlText($username, 'preview-outage-draft') | Out-Null
-    [GuardianPreviewNative]::SendMessage($overview, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::SendMessage($diagnostics, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     [GuardianPreviewNative]::SendMessage($Window, 0x28, $wifiAction, [IntPtr]1) | Out-Null
     [GuardianPreviewNative]::PostMessage($wifiAction, 0x100, [IntPtr]9, [IntPtr]::Zero) | Out-Null
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
@@ -1142,7 +1183,7 @@ function Test-PreviewOutageRecovery([IntPtr]$Window) {
         $before.Top -ne $after.Top -or $before.Bottom -ne $after.Bottom) {
         throw 'The retry countdown stalled or disturbed keyboard focus/layout.'
     }
-    $capture = Join-Path $captureDir ("overview-outage-recovery-$Dpi.png")
+    $capture = Join-Path $captureDir ("diagnostics-outage-recovery-$Dpi.png")
     Save-PreviewWindow $Window $capture
     Write-Output $capture
 
@@ -1159,7 +1200,7 @@ function Test-PreviewOutageRecovery([IntPtr]$Window) {
         $visible = [GuardianPreviewNative]::IsWindowVisible($adapter)
         throw "The recovery shortcut did not focus the network selector and preserve the settings draft. Focus=$focusId, selector visible=$visible."
     }
-    [GuardianPreviewNative]::SendMessage($overview, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::SendMessage($diagnostics, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     [GuardianPreviewNative]::PostMessage($wifiAction, 0x100, [IntPtr]9, [IntPtr]::Zero) | Out-Null
     $elapsed.Restart()
     while ([GuardianPreviewNative]::PreviewFocus($Window) -ne $ethernetAction -and $elapsed.ElapsedMilliseconds -lt 1200) {
@@ -1178,8 +1219,8 @@ function Test-PreviewOutageRecovery([IntPtr]$Window) {
         [GuardianPreviewNative]::IsWindowVisible($ethernetAction)) {
         throw 'Recovery controls remained visible after the connections recovered.'
     }
-    if ([GuardianPreviewNative]::GetDlgCtrlID([GuardianPreviewNative]::PreviewFocus($Window)) -ne 201) {
-        throw 'A disappearing focused action did not return focus to Immediate Check.'
+    if ([GuardianPreviewNative]::GetDlgCtrlID([GuardianPreviewNative]::PreviewFocus($Window)) -ne 207) {
+        throw 'A disappearing focused action did not return focus to Detect External.'
     }
     'The per-network recovery rows, live countdown, keyboard action, short-screen layout, draft preservation and recovery cleanup passed.'
 }
@@ -1266,14 +1307,16 @@ try {
         [GuardianPreviewNative]::SetWindowPos($previewWindow, [IntPtr]::Zero, -20000, -20000, $rect.Right-$rect.Left, $WindowHeight, 0x14) | Out-Null
     }
     Start-Sleep -Milliseconds 200
-    $pages = if ($Page -eq 'all') { @('overview', 'settings') } else { @($Page) }
+    $pages = if ($Page -eq 'all') { $pageNavigation.Keys } else { @($Page) }
     foreach ($capturePage in $pages) {
-        $navId = if ($capturePage -eq 'overview') { 301 } else { 302 }
+        $navId = $pageNavigation[$capturePage]
         $nav = [GuardianPreviewNative]::GetDlgItem($previewWindow, $navId)
         if ($nav -ne [IntPtr]::Zero) {
             [GuardianPreviewNative]::SendMessage($nav, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
         } elseif ($capturePage -eq 'overview') {
             Write-Warning 'This UI source has no overview navigation yet; captured the available page.'
+        } elseif ($capturePage -eq 'diagnostics') {
+            throw 'Connection Diagnostics is missing from the sidebar.'
         }
         Start-Sleep -Milliseconds 200
         if ($capturePage -eq 'overview' -and $Status -eq 'dual' -and $WindowHeight -ge 650) {
