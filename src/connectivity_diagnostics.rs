@@ -1,4 +1,5 @@
 use crate::diagnostics::{Action, Auth, Carrier, Diagnostics, External, Kind, Link, Role, Update};
+use crate::recovery::{Advice, Notice};
 use campus_network_guardian::{
     network::{self, ConnectionState, NetworkConnection, NetworkIdentity},
     portal::{DialState, ExternalReachability, PortalClient, PortalError, PortalStatus},
@@ -24,6 +25,7 @@ struct ProbeTarget {
 struct State {
     report: Diagnostics,
     targets: [Option<ProbeTarget>; 2],
+    recovery: [Option<Advice>; 2],
     revision: u64,
     generation: u64,
 }
@@ -31,6 +33,7 @@ struct State {
 impl State {
     fn invalidate_connections(&mut self) {
         self.targets = [None, None];
+        self.recovery = [None, None];
         for role in Role::ALL {
             self.report.update(role, Update::Link(Link::Unknown));
             self.clear_observations(role);
@@ -84,6 +87,7 @@ impl ConnectionDiagnostics {
         let mut state = self.state();
         state.report.configure(roles);
         state.targets = [None, None];
+        state.recovery = [None, None];
     }
 
     pub fn invalidate(&self) {
@@ -104,7 +108,7 @@ impl ConnectionDiagnostics {
         let link = match connection {
             ConnectionState::Ready(_) => Link::Matched,
             ConnectionState::DifferentEthernetAdapter => Link::AdapterChanged,
-            ConnectionState::Unavailable => Link::Unavailable,
+            _ => Link::Unavailable,
         };
         let previous = &state.targets[role.index()];
         let same = match (previous, connection.connection()) {
@@ -177,6 +181,30 @@ impl ConnectionDiagnostics {
 
     pub fn report(&self) -> String {
         self.state().report.report()
+    }
+
+    pub fn set_recovery(&self, role: Role, generation: u64, advice: Option<Advice>) {
+        let mut state = self.state();
+        if self.generation.load(Ordering::SeqCst) == generation {
+            state.recovery[role.index()] = advice;
+        }
+    }
+
+    pub fn recovery(&self) -> Vec<Notice> {
+        let state = self.state();
+        Role::ALL
+            .into_iter()
+            .filter_map(|role| {
+                let advice = state.recovery[role.index()]?;
+                Some(Notice {
+                    network: state.report.configured_label(role)?,
+                    secondary: role == Role::Secondary,
+                    reason: advice.reason,
+                    action: Some(advice.action),
+                    retry_at: advice.retry_at,
+                })
+            })
+            .collect()
     }
 
     pub fn check_external(&self) {
@@ -273,6 +301,23 @@ impl ConnectionDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_recovery_evidence_does_not_survive_a_new_generation() {
+        use crate::recovery::Action as RecoveryAction;
+        let view = new();
+        let issue = Advice::new("网关已变化", RecoveryAction::ChooseAdapter);
+        view.configure(&[(Role::Primary, Kind::Wifi), (Role::Secondary, Kind::Wifi)]);
+        view.set_recovery(Role::Secondary, 10, Some(issue));
+        let notices = view.recovery();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].secondary);
+        assert_eq!(notices[0].network, "第二个网络（Wi-Fi）");
+
+        view.generation.store(11, Ordering::SeqCst);
+        view.set_recovery(Role::Secondary, 10, Some(issue));
+        assert!(view.recovery().is_empty());
+    }
     use std::net::Ipv4Addr;
 
     fn identity() -> NetworkIdentity {

@@ -283,6 +283,12 @@ impl Diagnostics {
         label.into()
     }
 
+    pub(crate) fn configured_label(&self, role: Role) -> Option<String> {
+        self.networks[role.index()]
+            .as_ref()
+            .map(|network| self.network_label(role, network.kind))
+    }
+
     pub(crate) fn summary(&self) -> String {
         let now = Instant::now();
         let mut summary = String::new();

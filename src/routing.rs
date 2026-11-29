@@ -400,15 +400,65 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_ethernet_and_restores_metric_when_isp_recovers() {
+    fn release_acceptance_switches_to_wired_and_back_with_both_routes_present() {
         let (wifi, ethernet) = (target(12), target(20));
         let mut table = table(wifi, ethernet);
         table.routes[1].metric = 36;
+        let unrelated = table.routes[2].route;
         let mut preference = RoutePreference::default();
-        for pair in [(wifi, ethernet), (ethernet, wifi), (wifi, ethernet)] {
-            assert!(preference.update_routes(Some(pair), &mut table).unwrap());
+        for (preferred, backup) in [(wifi, ethernet), (ethernet, wifi), (wifi, ethernet)] {
+            assert!(preference
+                .update_routes(Some((preferred, backup)), &mut table)
+                .unwrap());
+            let preferred = table.find(preferred).unwrap().unwrap();
+            let backup = table.find(backup).unwrap().unwrap();
+            assert!(
+                preferred.metric + preferred.route.metric < backup.metric + backup.route.metric
+            );
+            assert_eq!(table.routes[2].route, unrelated);
         }
-        assert_eq!(table.writes, [(20, 1), (20, 0), (12, 2), (12, 1), (20, 1)]);
+        assert!(!preference.update_routes(None, &mut table).unwrap());
+        assert_eq!(
+            table.writes,
+            [(20, 1), (20, 0), (12, 2), (12, 1), (20, 1), (20, 0)]
+        );
+    }
+
+    #[test]
+    fn release_acceptance_releases_the_wired_metric_when_wifi_disconnects() {
+        let (wifi, ethernet) = (target(12), target(20));
+        let mut table = table(wifi, ethernet);
+        let mut preference = RoutePreference::default();
+        let pair = Some((wifi, ethernet));
+        let unrelated = table.routes[2].route;
+
+        assert!(preference.update_routes(pair, &mut table).unwrap());
+        let wifi_route = table.routes.remove(0);
+        assert!(!preference.update_routes(None, &mut table).unwrap());
+        assert!(table.find(wifi).unwrap().is_none());
+        assert_eq!(table.find(ethernet).unwrap().unwrap().route.metric, 0);
+
+        table.routes.insert(0, wifi_route);
+        assert!(preference.update_routes(pair, &mut table).unwrap());
+        assert_eq!(table.writes, [(20, 12), (20, 0), (20, 12)]);
+        assert_eq!(table.routes[2].route, unrelated);
+    }
+
+    #[test]
+    fn release_acceptance_does_not_adjust_routes_without_a_usable_pair() {
+        let (wifi, ethernet) = (target(12), target(20));
+        let mut table = table(wifi, ethernet);
+        let mut preference = RoutePreference::default();
+
+        // The worker supplies no pair when neither connection has usable status.
+        assert!(!preference.update_routes(None, &mut table).unwrap());
+
+        // The backup default route vanished between status selection and update.
+        table.routes.remove(1);
+        assert!(!preference
+            .update_routes(Some((wifi, ethernet)), &mut table)
+            .unwrap());
+        assert!(table.writes.is_empty());
     }
 
     #[test]

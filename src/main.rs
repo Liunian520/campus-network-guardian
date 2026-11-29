@@ -3,6 +3,7 @@
 mod analytics;
 mod connectivity_diagnostics;
 mod diagnostics;
+mod recovery;
 mod update;
 mod windows_ui;
 mod winhttp;
@@ -16,6 +17,7 @@ use campus_network_guardian::{
 };
 use connectivity_diagnostics::ConnectionDiagnostics;
 use diagnostics::{Action as DiagnosticAction, Kind as NetworkKind, Role};
+use recovery::{Action as RecoveryAction, Advice};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -350,6 +352,77 @@ mod startup_tests {
     }
 
     #[test]
+    fn release_acceptance_switches_only_to_a_confirmed_wired_connection() {
+        let now = Instant::now();
+        let ethernet = fake_config().identity;
+        let wifi = network::NetworkIdentity {
+            adapter_id: "wifi-test".into(),
+            ssid: Some(b"WHUT-ISP".to_vec()),
+            ..ethernet.clone()
+        };
+        let mut wired_link = GuardedNetwork::new(ethernet, now);
+        let mut wifi_link = GuardedNetwork::new(wifi, now);
+        let online = PortalStatus::Online(DialState::Connected);
+        let select = |time, wifi: &GuardedNetwork, wired: &GuardedNetwork| {
+            preferred_campus_route(
+                wifi.current_route_status(time),
+                wired.current_route_status(time),
+            )
+        };
+
+        assert_eq!(
+            wired_link.observe_status(now, Ok(PortalStatus::Offline)),
+            Action::Login
+        );
+        assert_eq!(select(now, &wifi_link, &wired_link), None);
+        wired_link.observe_status(now, Ok(online));
+        assert_eq!(
+            select(now, &wifi_link, &wired_link),
+            Some(RouteRole::Ethernet)
+        );
+        wifi_link.observe_status(now, Ok(online));
+        assert_eq!(select(now, &wifi_link, &wired_link), Some(RouteRole::Isp));
+
+        let disconnect = now + Duration::from_secs(16);
+        wifi_link.network_changed(disconnect);
+        assert_eq!(
+            select(disconnect, &wifi_link, &wired_link),
+            Some(RouteRole::Ethernet)
+        );
+        let stale = now + Duration::from_secs(90);
+        assert_eq!(select(stale, &wifi_link, &wired_link), None);
+        wired_link.observe_status(stale, Ok(online));
+        wifi_link.observe_status(stale, Ok(PortalStatus::Online(DialState::Pending)));
+        assert_eq!(
+            select(stale, &wifi_link, &wired_link),
+            Some(RouteRole::Ethernet)
+        );
+        wifi_link.observe_status(stale, Ok(online));
+        assert_eq!(select(stale, &wifi_link, &wired_link), Some(RouteRole::Isp));
+    }
+
+    #[test]
+    fn recovery_links_take_precedence_and_manual_password_holds_have_no_countdown() {
+        let now = Instant::now();
+        let mut link = GuardedNetwork::new(fake_config().identity, now);
+        link.observe_status(now, Err(PortalError::Network));
+        let retry = link.recovery_advice().unwrap();
+        assert_eq!(retry.action, RecoveryAction::CheckNow);
+        assert_eq!(retry.retry_at, Some(now + Duration::from_secs(15)));
+
+        link.link_issue = connection_advice(network::ConnectionState::WifiSsidAccessDenied, true);
+        let denied = link.recovery_advice().unwrap();
+        assert_eq!(denied.action, RecoveryAction::LocationSettings);
+        assert_eq!(denied.retry_at, None);
+        link.link_issue = None;
+
+        link.pause("密码已删除，自动操作已暂停");
+        let paused = link.recovery_advice().unwrap();
+        assert_eq!(paused.action, RecoveryAction::Credentials);
+        assert_eq!(paused.retry_at, None);
+    }
+
+    #[test]
     fn second_adapter_requires_connection_to_enroll_but_can_be_retained_offline() {
         let primary = fake_config();
         let mut settings = ui_settings(&Some(primary.clone()));
@@ -484,6 +557,8 @@ struct GuardedNetwork {
     last_connection: Option<network::NetworkConnection>,
     mac_guard: wifi_mac::Guard,
     mac_retry_at: Option<Instant>,
+    link_issue: Option<Advice>,
+    mac_readiness: wifi_mac::Readiness,
     route_status: Option<(Instant, PortalStatus)>,
     message: &'static str,
 }
@@ -498,6 +573,8 @@ impl GuardedNetwork {
             last_connection: None,
             mac_guard: wifi_mac::Guard::default(),
             mac_retry_at: None,
+            link_issue: None,
+            mac_readiness: wifi_mac::Readiness::Ready,
             route_status: None,
         }
     }
@@ -514,14 +591,17 @@ impl GuardedNetwork {
     fn network_changed(&mut self, now: Instant) {
         self.last_connection = None;
         self.mac_retry_at = None;
+        self.link_issue = None;
+        self.mac_readiness = wifi_mac::Readiness::Ready;
         self.route_status = None;
         self.controller.network_changed(now);
         self.message = self.controller.message();
     }
 
     fn pause(&mut self, message: &'static str) {
-        self.controller.credentials_deleted();
+        self.controller.pause_configuration(message);
         self.route_status = None;
+        self.mac_readiness = wifi_mac::Readiness::Ready;
         self.message = message;
     }
 
@@ -574,12 +654,13 @@ impl GuardedNetwork {
             self.network_changed(Instant::now());
             self.last_connection = connection;
         }
+        self.link_issue = connection_advice(state, self.identity.ssid.is_some());
         let Some(connection) = connection else {
-            self.message = match state {
-                network::ConnectionState::DifferentEthernetAdapter => {
-                    "以太网网卡已变化，自动操作已暂停。请在设置中重新选择校园网网卡"
-                }
-                _ => "校园网络不匹配或不可用，已暂停",
+            self.message = if state == network::ConnectionState::DifferentEthernetAdapter {
+                "以太网网卡已变化，自动操作已暂停。请在设置中重新选择校园网网卡"
+            } else {
+                self.link_issue
+                    .map_or("校园网络暂不可用", |issue| issue.reason)
             };
             return Ok(());
         };
@@ -600,6 +681,7 @@ impl GuardedNetwork {
             }
             _ => wifi_mac::Readiness::Manual(wifi_mac::Error::Changed),
         };
+        self.mac_readiness = readiness;
         if readiness != wifi_mac::Readiness::Ready {
             self.route_status = None;
             self.message = readiness.message();
@@ -633,6 +715,7 @@ impl GuardedNetwork {
         let portal_status = portal.status();
         diagnostics.observe_portal(role, portal_status);
         let action = self.observe_status(Instant::now(), portal_status);
+        diagnostics.set_recovery(role, applied_generation, self.recovery_advice());
         if action == Action::NetworkChanged {
             self.last_connection = None;
             return Ok(());
@@ -709,6 +792,78 @@ impl GuardedNetwork {
                 .saturating_duration_since(now)
         })
     }
+
+    fn recovery_advice(&self) -> Option<Advice> {
+        use campus_network_guardian::controller::Recovery;
+        use wifi_mac::{Error, Readiness};
+
+        if let Some(issue) = self.link_issue {
+            return Some(issue);
+        }
+
+        if self.controller.configuration_available() {
+            match self.mac_readiness {
+                Readiness::WaitingForReconnect => {
+                    return Some(
+                        Advice::new(
+                            "随机 MAC 已关闭，等待下次连接以确认固定地址。",
+                            RecoveryAction::KnownNetworks,
+                        )
+                        .with_retry(self.mac_retry_at),
+                    );
+                }
+                Readiness::Manual(error) => {
+                    let action = match error {
+                        Error::Query | Error::UnknownMac | Error::Managed => {
+                            RecoveryAction::WifiSettings
+                        }
+                        _ => RecoveryAction::KnownNetworks,
+                    };
+                    return Some(Advice::new(self.mac_readiness.message(), action));
+                }
+                Readiness::Ready => {}
+            }
+        }
+
+        let advice = match self.controller.recovery()? {
+            Recovery::Settings => Advice::new(self.message, RecoveryAction::Credentials),
+            Recovery::Portal => Advice::new(self.message, RecoveryAction::Portal),
+            Recovery::Retry { reason, at } => {
+                Advice::new(reason, RecoveryAction::CheckNow).with_retry(Some(at))
+            }
+        };
+        Some(advice)
+    }
+}
+
+fn connection_advice(state: network::ConnectionState, wifi: bool) -> Option<Advice> {
+    use network::ConnectionState::*;
+    use RecoveryAction::*;
+
+    let (reason, action) = match state {
+        Ready(_) => return None,
+        DifferentEthernetAdapter => ("以太网网卡已变化，请重新选择校园网网卡。", ChooseAdapter),
+        EthernetDisconnected => ("校园以太网未连接，请检查网线或网络设置。", NetworkSettings),
+        WifiDisconnected => ("无线网卡未连接，请先连接已保存的校园 Wi-Fi。", WifiSettings),
+        WifiSsidAccessDenied => (
+            "Windows 拒绝读取 Wi-Fi 名称，请检查位置服务和桌面应用权限。",
+            LocationSettings,
+        ),
+        WifiSsidUnavailable => ("暂时无法读取 Wi-Fi 名称，请检查连接。", WifiSettings),
+        DifferentWifi => (
+            "当前 Wi-Fi 与保存的校园网络不同，请切回校园 Wi-Fi。",
+            WifiSettings,
+        ),
+        GatewayChanged => (
+            "网关与保存的校园网络不同，请确认网络后重新选择网卡。",
+            ChooseAdapter,
+        ),
+        Ipv4Pending => ("此网卡的 IPv4 地址或网关尚未就绪。", NetworkSettings),
+        RouteUnavailable => ("当前网卡没有通向认证门户的匹配路由。", NetworkSettings),
+        Unavailable if wifi => ("暂时无法识别已保存的校园无线网卡。", WifiSettings),
+        Unavailable => ("暂时无法识别已保存的校园以太网网卡。", NetworkSettings),
+    };
+    Some(Advice::new(reason, action))
 }
 
 fn apply_campus_route_preference(
@@ -914,10 +1069,12 @@ fn worker(
                     credentials_unavailable = true;
                     break;
                 }
+                diagnostics.set_recovery(role, applied_generation, network.recovery_advice());
             }
             if credentials_unavailable {
-                for network in &mut networks {
+                for (role, network) in Role::ALL.into_iter().zip(&mut networks) {
                     network.pause("密码不可用，自动操作已暂停，请打开设置");
+                    diagnostics.set_recovery(role, applied_generation, network.recovery_advice());
                 }
             }
         }
@@ -1019,6 +1176,7 @@ fn main() {
     let analytics_status = analytics.clone();
     let diagnostics_summary = diagnostics.clone();
     let diagnostics_report = diagnostics.clone();
+    let diagnostics_recovery = diagnostics.clone();
     let _ = windows_ui::run(
         initial,
         adapters,
@@ -1055,6 +1213,7 @@ fn main() {
         windows_ui::UiDiagnostics {
             summary: Box::new(move || diagnostics_summary.summary()),
             report: Box::new(move || diagnostics_report.report()),
+            recovery: Box::new(move || diagnostics_recovery.recovery()),
             check_external: Box::new(move || diagnostics.check_external()),
         },
     );

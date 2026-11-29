@@ -13,13 +13,57 @@ pub enum Action {
 enum Hold {
     None,
     Manual,
-    Login,
+    LoginSettings,
+    LoginPortal,
     Configuration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    Settings,
+    Portal,
+    Retry { reason: &'static str, at: Instant },
+}
+
+#[derive(Clone, Copy)]
+enum RetryCause {
+    PortalUnreachable,
+    UnexpectedResponse,
+    EntryUnavailable,
+    UnconfirmedAction,
+    AlreadyOnline,
+    AuthExpired,
+    LoginNotOnline,
+    DialTimedOut,
+    DialFailed,
+}
+
+impl RetryCause {
+    fn text(self) -> (&'static str, &'static str) {
+        match self {
+            Self::PortalUnreachable => ("认证门户不可达", "认证门户不可达，将延迟检查"),
+            Self::UnexpectedResponse => ("认证门户响应异常", "门户响应异常，将自动重试"),
+            Self::EntryUnavailable => ("校园认证入口暂不可达", "校园认证入口暂不可达，将延迟重试"),
+            Self::UnconfirmedAction => (
+                "上次恢复结果未确认，将复查认证门户",
+                "请求结果未知，先观察门户状态",
+            ),
+            Self::AlreadyOnline => (
+                "门户提示已在线，连接状态待复查",
+                "门户提示已在线，正在复核状态",
+            ),
+            Self::AuthExpired => ("校园认证已失效", "校园认证已失效，等待自动恢复"),
+            Self::LoginNotOnline => ("认证后仍未在线", "认证后仍未在线，将延迟重试"),
+            Self::DialTimedOut => ("运营商拨号超时", "运营商拨号超时，稍后检查"),
+            Self::DialFailed => ("运营商拨号未成功", "拨号未成功，将延迟重试"),
+        }
+    }
 }
 
 pub struct Controller {
     next: Instant,
     retry_until: Option<Instant>,
+    retry_cause: Option<RetryCause>,
     failures: u8,
     hold: Hold,
     dial_poll: Option<u8>,
@@ -32,6 +76,7 @@ impl Controller {
         Self {
             next: now,
             retry_until: None,
+            retry_cause: None,
             failures: 0,
             hold: Hold::None,
             dial_poll: None,
@@ -57,8 +102,26 @@ impl Controller {
             self.hold_message.unwrap_or(self.message)
         }
     }
+    pub fn recovery(&self) -> Option<Recovery> {
+        match self.hold {
+            Hold::Configuration | Hold::LoginSettings => Some(Recovery::Settings),
+            Hold::Manual | Hold::LoginPortal => Some(Recovery::Portal),
+            Hold::None => self.retry_cause.map(|cause| Recovery::Retry {
+                reason: cause.text().0,
+                at: if matches!(cause, RetryCause::UnconfirmedAction)
+                    && self.uncertain_action.is_some()
+                {
+                    self.next
+                } else {
+                    self.retry_until
+                        .map_or(self.next, |until| self.next.max(until))
+                },
+            }),
+        }
+    }
     pub fn network_changed(&mut self, now: Instant) {
         self.next = now + Duration::from_secs(5);
+        self.retry_cause = None;
         self.message = "网络已变化，正在等待网络稳定";
     }
     pub fn configured(&mut self, now: Instant) {
@@ -66,13 +129,17 @@ impl Controller {
         self.hold_message = None;
         self.failures = 0;
         self.retry_until = None;
+        self.retry_cause = None;
         self.dial_poll = None;
         self.next = now;
     }
     pub fn credentials_deleted(&mut self) {
+        self.pause_configuration("密码不可用，自动操作已暂停，请打开设置");
+    }
+    pub fn pause_configuration(&mut self, reason: &'static str) {
         self.hold = Hold::Configuration;
         self.dial_poll = None;
-        self.message = "密码不可用，自动操作已暂停，请打开设置";
+        self.message = reason;
         self.hold_message = Some(self.message);
     }
     pub fn check_now(&mut self, now: Instant) {
@@ -81,11 +148,20 @@ impl Controller {
     fn allowed(&self, now: Instant) -> bool {
         self.retry_until.is_none_or(|until| now >= until)
     }
-    fn defer(&mut self, now: Instant, message: &'static str) {
-        if !self.allowed(now) {
+    fn cooling_down(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.retry_until.filter(|until| now < *until) {
+            self.next = self.next.min(until);
             self.message = "重试冷却中，暂不执行认证或重拨";
+            return true;
+        }
+        false
+    }
+    fn defer(&mut self, now: Instant, cause: RetryCause) {
+        if self.cooling_down(now) {
+            self.retry_cause.get_or_insert(cause);
             return;
         }
+        self.retry_cause = Some(cause);
         self.failures = self.failures.saturating_add(1);
         let secs = match self.failures {
             1 => 15,
@@ -99,7 +175,7 @@ impl Controller {
         self.message = if secs == 300 {
             "连续失败，将在 5 分钟后自动重试"
         } else {
-            message
+            cause.text().1
         };
     }
     pub fn on_action_result(
@@ -121,7 +197,7 @@ impl Controller {
                 self.message = "校园认证成功，等待检查运营商拨号";
             }
             Ok(Some(PortalStatus::Offline)) if action == Action::Login => {
-                self.defer(now, "认证后仍未在线，将延迟重试")
+                self.defer(now, RetryCause::LoginNotOnline)
             }
             Ok(Some(PortalStatus::Online(DialState::Pending))) if action == Action::Login => {
                 self.dial_poll = Some(15);
@@ -143,10 +219,10 @@ impl Controller {
                     // Observe the old state for a full minute before retrying it.
                     self.uncertain_action = Some((action, now + Duration::from_secs(60)));
                 }
-                self.defer(now, "请求结果未知，先观察门户状态");
+                self.defer(now, RetryCause::UnconfirmedAction);
             }
             Err(PortalError::DiscoveryUnavailable) => {
-                self.defer(now, "校园认证入口暂不可达，将延迟重试");
+                self.defer(now, RetryCause::EntryUnavailable);
             }
             Err(PortalError::NetworkChanged) => {
                 if matches!(action, Action::Login | Action::Redial) {
@@ -155,11 +231,11 @@ impl Controller {
                 self.network_changed(now);
             }
             Err(PortalError::ManualAction) => {
-                self.hold = Hold::Login;
+                self.hold = Hold::LoginSettings;
                 self.message = "账号或密码需要人工处理，请检查并重新保存设置";
             }
             Err(PortalError::ContextUnknown) => {
-                self.hold = Hold::Login;
+                self.hold = Hold::LoginPortal;
                 self.message = "校园认证参数无法识别，自动登录已暂停，请检查网络";
             }
             Err(PortalError::Captcha) => {
@@ -167,7 +243,11 @@ impl Controller {
                 self.message = "需要人工处理验证码，请打开认证页面";
             }
             Err(PortalError::CheckFailed(reason) | PortalError::LoginFailed(reason)) => {
-                self.hold = Hold::Login;
+                self.hold = if reason == AuthFailure::Password {
+                    Hold::LoginSettings
+                } else {
+                    Hold::LoginPortal
+                };
                 self.message = match (result, reason) {
                     (Err(PortalError::CheckFailed(_)), AuthFailure::Password) => {
                         "登录预检提示密码有误，请检查并重新保存设置"
@@ -190,17 +270,17 @@ impl Controller {
             Err(PortalError::AlreadyOnline) => {
                 // Defensive fallback if this signal ever reaches the controller.
                 self.uncertain_action = Some((Action::Login, now + Duration::from_secs(60)));
-                self.defer(now, "门户提示已在线，正在复核状态");
+                self.defer(now, RetryCause::AlreadyOnline);
             }
             Err(PortalError::Unexpected) if action == Action::Login => {
-                self.hold = Hold::Login;
+                self.hold = Hold::LoginSettings;
                 self.message = "登录响应无法识别，自动登录已暂停，请检查并重新保存设置";
             }
             Err(PortalError::Unexpected) => {
                 if action == Action::Redial {
                     self.uncertain_action = Some((action, now + Duration::from_secs(60)));
                 }
-                self.defer(now, "门户响应异常，将自动重试");
+                self.defer(now, RetryCause::UnexpectedResponse);
             }
         }
         if self.hold != previous_hold {
@@ -220,6 +300,7 @@ impl Controller {
             );
             if still_old && now < deadline {
                 self.next = (now + Duration::from_secs(4)).min(deadline);
+                self.retry_cause = Some(RetryCause::UnconfirmedAction);
                 self.message = "请求结果未知，正在等待门户更新状态";
                 return Action::None;
             }
@@ -239,6 +320,7 @@ impl Controller {
                     self.retry_until = None;
                 }
                 self.dial_poll = None;
+                self.retry_cause = None;
                 self.message = if self.hold == Hold::None {
                     "校园网在线"
                 } else {
@@ -251,13 +333,14 @@ impl Controller {
                     self.hold = Hold::None;
                 }
                 self.message = "运营商正在拨号";
+                self.retry_cause = None;
                 let remaining = self.dial_poll.get_or_insert(15);
                 *remaining = remaining.saturating_sub(1);
                 if *remaining > 0 {
                     self.next = now + Duration::from_secs(4);
                 } else {
                     self.dial_poll = None;
-                    self.defer(now, "运营商拨号超时，稍后检查");
+                    self.defer(now, RetryCause::DialTimedOut);
                 }
                 Action::None
             }
@@ -266,7 +349,7 @@ impl Controller {
                     self.hold = Hold::None;
                 }
                 if self.dial_poll.take().is_some() {
-                    self.defer(now, "拨号未成功，将延迟重试");
+                    self.defer(now, RetryCause::DialFailed);
                     return Action::None;
                 }
                 if self.hold == Hold::Configuration
@@ -274,10 +357,22 @@ impl Controller {
                 {
                     return Action::None;
                 }
-                if !self.allowed(now) {
-                    self.message = "重试冷却中，暂不执行认证或重拨";
+                if self.cooling_down(now) {
+                    if self.retry_cause.is_none_or(|cause| {
+                        matches!(
+                            cause,
+                            RetryCause::PortalUnreachable | RetryCause::UnexpectedResponse
+                        )
+                    }) {
+                        self.retry_cause = Some(if state == PortalStatus::Offline {
+                            RetryCause::AuthExpired
+                        } else {
+                            RetryCause::DialFailed
+                        });
+                    }
                     return Action::None;
                 }
+                self.retry_cause = None;
                 if state == PortalStatus::Offline {
                     self.message = "校园认证失效，正在登录";
                     Action::Login
@@ -295,9 +390,9 @@ impl Controller {
                 self.defer(
                     now,
                     if error == PortalError::Network {
-                        "认证门户不可达，将延迟检查"
+                        RetryCause::PortalUnreachable
                     } else {
-                        "门户响应异常，将自动重试"
+                        RetryCause::UnexpectedResponse
                     },
                 );
                 Action::None
@@ -425,6 +520,73 @@ mod tests {
                 Ok(PortalStatus::Offline)
             ),
             Action::Login
+        );
+    }
+
+    #[test]
+    fn recovery_deadline_survives_early_check_and_clears_when_online() {
+        let now = Instant::now();
+        let mut controller = Controller::new(now);
+        controller.on_status(now, Err(PortalError::Network));
+        let retry = Recovery::Retry {
+            reason: "认证门户不可达",
+            at: now + Duration::from_secs(15),
+        };
+        assert_eq!(controller.recovery(), Some(retry));
+
+        let early = now + Duration::from_secs(2);
+        controller.check_now(early);
+        assert_eq!(
+            controller.on_status(early, Ok(PortalStatus::Offline)),
+            Action::None
+        );
+        assert_eq!(
+            controller.recovery(),
+            Some(Recovery::Retry {
+                reason: "校园认证已失效",
+                at: now + Duration::from_secs(15),
+            })
+        );
+        assert_eq!(controller.next(), now + Duration::from_secs(15));
+
+        controller.on_status(early, Ok(PortalStatus::Online(DialState::Connected)));
+        assert_eq!(controller.recovery(), None);
+    }
+
+    #[test]
+    fn recovery_distinguishes_settings_and_portal_holds() {
+        let now = Instant::now();
+        let mut controller = Controller::new(now);
+        controller.on_action_result(
+            now,
+            Action::Login,
+            Err(PortalError::LoginFailed(AuthFailure::Password)),
+        );
+        assert_eq!(controller.recovery(), Some(Recovery::Settings));
+
+        controller.configured(now);
+        controller.on_action_result(now, Action::Login, Err(PortalError::Captcha));
+        assert_eq!(controller.recovery(), Some(Recovery::Portal));
+        controller.on_status(now, Ok(PortalStatus::Online(DialState::Connected)));
+        assert_eq!(controller.recovery(), None);
+    }
+
+    #[test]
+    fn recovery_counts_down_to_status_check_after_an_uncertain_post() {
+        let now = Instant::now();
+        let mut controller = Controller::new(now);
+        controller.on_action_result(now, Action::Redial, Err(PortalError::Network));
+        let recheck = controller.next();
+        assert_eq!(
+            controller.on_status(recheck, Ok(PortalStatus::Online(DialState::Failed))),
+            Action::None
+        );
+        assert_eq!(
+            controller.recovery(),
+            Some(Recovery::Retry {
+                reason: "上次恢复结果未确认，将复查认证门户",
+                at: recheck + Duration::from_secs(4),
+            })
         );
     }
     #[test]

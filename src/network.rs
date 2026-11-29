@@ -29,7 +29,7 @@ fn match_adapter(expected: &NetworkIdentity, adapters: &[Adapter]) -> Option<Net
 /// Enumerates connected physical Ethernet and Wi-Fi adapters with an IPv4 gateway.
 /// A wireless adapter is omitted if Windows does not permit reading its SSID.
 pub fn list_adapters() -> io::Result<Vec<Adapter>> {
-    platform::list_adapters()
+    Ok(platform::scan_adapters(None)?.candidates)
 }
 
 /// Connection details are refreshed every time; interface indices are not stable across boots.
@@ -43,6 +43,14 @@ pub struct NetworkConnection {
 pub enum ConnectionState {
     Ready(NetworkConnection),
     DifferentEthernetAdapter,
+    EthernetDisconnected,
+    WifiDisconnected,
+    WifiSsidAccessDenied,
+    WifiSsidUnavailable,
+    DifferentWifi,
+    GatewayChanged,
+    Ipv4Pending,
+    RouteUnavailable,
     Unavailable,
 }
 
@@ -55,17 +63,56 @@ impl ConnectionState {
     }
 }
 
+#[derive(Default)]
+struct AdapterScan {
+    candidates: Vec<Adapter>,
+    selected_issue: Option<ConnectionState>,
+}
+
+fn attachment_issue(
+    expected: &NetworkIdentity,
+    ssid: Option<&[u8]>,
+    gateway: Option<Ipv4Addr>,
+    ipv4: Option<Ipv4Addr>,
+) -> Option<ConnectionState> {
+    if ssid != expected.ssid.as_deref() {
+        return Some(ConnectionState::DifferentWifi);
+    }
+    if gateway.is_some_and(|gateway| gateway != expected.gateway) {
+        return Some(ConnectionState::GatewayChanged);
+    }
+    if ipv4.is_none() || gateway.is_none() {
+        return Some(ConnectionState::Ipv4Pending);
+    }
+    None
+}
+
 fn resolve_connection(
     expected: &NetworkIdentity,
     adapters: &[Adapter],
+    selected_issue: Option<ConnectionState>,
     route_matches: impl FnOnce(NetworkConnection, Ipv4Addr) -> io::Result<bool>,
 ) -> io::Result<ConnectionState> {
     if let Some(connection) = match_adapter(expected, adapters) {
         return Ok(if route_matches(connection, expected.gateway)? {
             ConnectionState::Ready(connection)
         } else {
-            ConnectionState::Unavailable
+            ConnectionState::RouteUnavailable
         });
+    }
+    if let Some(adapter) = adapters.iter().find(|adapter| {
+        let identity = &adapter.identity;
+        identity.adapter_id == expected.adapter_id
+            && identity.ssid.is_some() == expected.ssid.is_some()
+    }) {
+        if let Some(issue) = attachment_issue(
+            expected,
+            adapter.identity.ssid.as_deref(),
+            Some(adapter.identity.gateway),
+            Some(adapter.ipv4),
+        ) {
+            return Ok(issue);
+        }
     }
     // A matching gateway on another adapter is only a reason to prompt the
     // user to reselect. It never authorizes sending credentials.
@@ -78,12 +125,18 @@ fn resolve_connection(
     {
         return Ok(ConnectionState::DifferentEthernetAdapter);
     }
-    Ok(ConnectionState::Unavailable)
+    Ok(selected_issue.unwrap_or(ConnectionState::Unavailable))
 }
 
-/// Verify the selected interface and distinguish a potentially replaced wired adapter.
+/// Verify the selected interface and report observed obstacles to reaching the portal.
 pub fn inspect_connection(expected: &NetworkIdentity) -> io::Result<ConnectionState> {
-    resolve_connection(expected, &list_adapters()?, platform::route_matches)
+    let scan = platform::scan_adapters(Some(expected))?;
+    resolve_connection(
+        expected,
+        &scan.candidates,
+        scan.selected_issue,
+        platform::route_matches,
+    )
 }
 
 /// Verify identity and a route to the fixed campus portal through the selected interface.
@@ -101,7 +154,7 @@ mod platform {
     pub fn route_matches(_: NetworkConnection, _: Ipv4Addr) -> io::Result<bool> {
         Ok(false)
     }
-    pub fn list_adapters() -> io::Result<Vec<Adapter>> {
+    pub(super) fn scan_adapters(_: Option<&NetworkIdentity>) -> io::Result<AdapterScan> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Windows required",
@@ -118,13 +171,17 @@ mod platform {
         ptr::{null, null_mut},
     };
     use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_STATE};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GetBestRoute2, GetIfEntry2, GAA_FLAG_INCLUDE_GATEWAYS,
         IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
     };
-    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::NetworkManagement::Ndis::{
+        IfOperStatusUp, MediaConnectStateDisconnected,
+    };
     use windows_sys::Win32::NetworkManagement::WiFi::{
-        wlan_interface_state_connected, wlan_intf_opcode_current_connection, WlanCloseHandle,
+        wlan_interface_state_connected, wlan_interface_state_disconnected,
+        wlan_interface_state_disconnecting, wlan_intf_opcode_current_connection, WlanCloseHandle,
         WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WLAN_CONNECTION_ATTRIBUTES,
     };
     use windows_sys::Win32::Networking::WinSock::{
@@ -160,11 +217,11 @@ mod platform {
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
     }
 
-    unsafe fn wifi_ssid(guid: &GUID) -> Option<Vec<u8>> {
+    unsafe fn wifi_ssid(guid: &GUID) -> Result<Vec<u8>, ConnectionState> {
         let mut version = 0;
         let mut handle = null_mut();
         if WlanOpenHandle(2, null(), &mut version, &mut handle) != 0 {
-            return None;
+            return Err(ConnectionState::WifiSsidUnavailable);
         }
         let mut data = null_mut::<c_void>();
         let mut size = 0;
@@ -177,23 +234,27 @@ mod platform {
             &mut data,
             null_mut(),
         );
-        let value = if result == 0
-            && !data.is_null()
-            && size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()
-        {
-            let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-            let ssid = &connection.wlanAssociationAttributes.dot11Ssid;
-            let len = ssid.uSSIDLength as usize;
-            if connection.isState == wlan_interface_state_connected
-                && len > 0
-                && len <= ssid.ucSSID.len()
-            {
-                Some(ssid.ucSSID[..len].to_vec())
-            } else {
-                None
+        let value = match result {
+            ERROR_ACCESS_DENIED => Err(ConnectionState::WifiSsidAccessDenied),
+            ERROR_INVALID_STATE => Err(ConnectionState::WifiDisconnected),
+            0 if !data.is_null() && size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>() => {
+                let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+                let ssid = &connection.wlanAssociationAttributes.dot11Ssid;
+                let len = ssid.uSSIDLength as usize;
+                if connection.isState == wlan_interface_state_connected
+                    && len > 0
+                    && len <= ssid.ucSSID.len()
+                {
+                    Ok(ssid.ucSSID[..len].to_vec())
+                } else if connection.isState == wlan_interface_state_disconnected
+                    || connection.isState == wlan_interface_state_disconnecting
+                {
+                    Err(ConnectionState::WifiDisconnected)
+                } else {
+                    Err(ConnectionState::WifiSsidUnavailable)
+                }
             }
-        } else {
-            None
+            _ => Err(ConnectionState::WifiSsidUnavailable),
         };
         if !data.is_null() {
             WlanFreeMemory(data);
@@ -239,7 +300,7 @@ mod platform {
         }
     }
 
-    pub fn list_adapters() -> io::Result<Vec<Adapter>> {
+    pub(super) fn scan_adapters(expected: Option<&NetworkIdentity>) -> io::Result<AdapterScan> {
         unsafe {
             let mut size = 15_000u32;
             let mut result;
@@ -269,15 +330,26 @@ mod platform {
             if result != 0 {
                 return Err(io::Error::from_raw_os_error(result as i32));
             }
-            let mut output = Vec::new();
+            let mut scan = AdapterScan::default();
             let mut current = storage.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
             while !current.is_null() {
                 let adapter = &*current;
                 current = adapter.Next;
-                if adapter.OperStatus != IfOperStatusUp
-                    || (adapter.IfType != ETHERNET && adapter.IfType != WIFI)
+                if (adapter.IfType != ETHERNET && adapter.IfType != WIFI)
                     || adapter.AdapterName.is_null()
                 {
+                    continue;
+                }
+                let is_wifi = adapter.IfType == WIFI;
+                let up = adapter.OperStatus == IfOperStatusUp;
+                if !up && expected.is_none() {
+                    continue;
+                }
+                let adapter_id = CStr::from_ptr(adapter.AdapterName as *const i8).to_string_lossy();
+                let selected = expected.filter(|expected| {
+                    expected.ssid.is_some() == is_wifi && expected.adapter_id == adapter_id
+                });
+                if !up && selected.is_none() {
                     continue;
                 }
                 let mut row: MIB_IF_ROW2 = zeroed();
@@ -287,10 +359,25 @@ mod platform {
                 {
                     continue;
                 }
-                let ssid = if adapter.IfType == WIFI {
+                if !up {
+                    if row.MediaConnectState == MediaConnectStateDisconnected {
+                        scan.selected_issue = Some(if is_wifi {
+                            ConnectionState::WifiDisconnected
+                        } else {
+                            ConnectionState::EthernetDisconnected
+                        });
+                    }
+                    continue;
+                }
+                let ssid = if is_wifi {
                     match wifi_ssid(&row.InterfaceGuid) {
-                        Some(s) => Some(s),
-                        None => continue,
+                        Ok(ssid) => Some(ssid),
+                        Err(issue) => {
+                            if selected.is_some() {
+                                scan.selected_issue = Some(issue);
+                            }
+                            continue;
+                        }
                     }
                 } else {
                     None
@@ -318,22 +405,22 @@ mod platform {
                 let local = only_one(&locals);
                 let gateway = only_one(&gateway_addresses);
                 if let (Some(ipv4), Some(gateway)) = (local, gateway) {
-                    let adapter_id = CStr::from_ptr(adapter.AdapterName as *const i8)
-                        .to_string_lossy()
-                        .into_owned();
-                    output.push(Adapter {
+                    scan.candidates.push(Adapter {
                         name: wide(adapter.FriendlyName),
                         ipv4,
                         interface_index: row.InterfaceIndex,
                         identity: NetworkIdentity {
-                            adapter_id,
+                            adapter_id: adapter_id.into_owned(),
                             gateway,
                             ssid,
                         },
                     });
+                } else if let Some(expected) = selected {
+                    scan.selected_issue =
+                        attachment_issue(expected, ssid.as_deref(), gateway, local);
                 }
             }
-            Ok(output)
+            Ok(scan)
         }
     }
 }
@@ -458,18 +545,26 @@ mod tests {
         let saved = adapter("original-ethernet", "10.0.0.1", None, "10.0.0.5");
         let mut other = adapter("other-ethernet", "10.0.0.1", None, "10.0.0.7");
         other.interface_index = 2;
-        let state = resolve_connection(&saved.identity, std::slice::from_ref(&other), |_, _| {
-            panic!("do not inspect the replacement's portal route")
-        })
+        let state = resolve_connection(
+            &saved.identity,
+            std::slice::from_ref(&other),
+            None,
+            |_, _| panic!("do not inspect the replacement's portal route"),
+        )
         .unwrap();
         assert_eq!(state, ConnectionState::DifferentEthernetAdapter);
         assert!(state.connection().is_none());
 
-        let state = resolve_connection(&saved.identity, &[other, saved.clone()], |route, _| {
-            assert_eq!(route.ipv4, saved.ipv4);
-            assert_eq!(route.interface_index, saved.interface_index);
-            Ok(true)
-        })
+        let state = resolve_connection(
+            &saved.identity,
+            &[other, saved.clone()],
+            None,
+            |route, _| {
+                assert_eq!(route.ipv4, saved.ipv4);
+                assert_eq!(route.interface_index, saved.interface_index);
+                Ok(true)
+            },
+        )
         .unwrap();
         assert!(state.connection().is_some());
     }
@@ -481,6 +576,85 @@ mod tests {
         let unknown_ssid = adapter("wifi", "10.0.0.1", None, "10.0.0.5");
         for network in [changed_gateway, changed_ssid, unknown_ssid] {
             assert_eq!(match_adapter(&saved.identity, &[network]), None);
+        }
+    }
+
+    #[test]
+    fn diagnoses_changes_on_the_selected_adapter_without_probing_the_portal_route() {
+        let saved = adapter("wifi", "10.0.0.1", Some(b"WHUT-ISP\xff"), "10.0.0.5");
+        let another_wifi = adapter("wifi", "10.0.0.1", Some(b"WHUT-ISP\xfe"), "10.0.0.5");
+        let changed_gateway = adapter("wifi", "10.1.0.1", Some(b"WHUT-ISP\xff"), "10.1.0.5");
+        let different_adapter = adapter("other", "10.0.0.1", Some(b"OTHER"), "10.0.0.5");
+        for (observed, issue) in [
+            (another_wifi, ConnectionState::DifferentWifi),
+            (changed_gateway, ConnectionState::GatewayChanged),
+            (different_adapter, ConnectionState::Unavailable),
+        ] {
+            let state = resolve_connection(&saved.identity, &[observed], None, |_, _| {
+                panic!("a changed identity must not proceed to route verification")
+            })
+            .unwrap();
+            assert!(state.connection().is_none());
+            assert_eq!(state, issue);
+        }
+    }
+
+    #[test]
+    fn a_matching_identity_without_a_matching_route_is_not_ready() {
+        let selected = adapter("ethernet", "10.0.0.1", None, "10.0.0.5");
+        let state = resolve_connection(
+            &selected.identity,
+            std::slice::from_ref(&selected),
+            None,
+            |_, _| Ok(false),
+        )
+        .unwrap();
+        assert!(state.connection().is_none());
+        assert_eq!(state, ConnectionState::RouteUnavailable);
+    }
+
+    #[test]
+    fn identifies_an_address_wait_only_after_checking_observed_network_identity() {
+        let saved = adapter("wifi", "10.0.0.1", Some(b"WHUT-ISP"), "10.0.0.5");
+        let id = &saved.identity;
+        assert_eq!(
+            attachment_issue(id, Some(b"WHUT-ISP"), None, None),
+            Some(ConnectionState::Ipv4Pending)
+        );
+        assert_eq!(
+            attachment_issue(id, Some(b"WHUT-ISP"), Some(id.gateway), None),
+            Some(ConnectionState::Ipv4Pending)
+        );
+        assert_eq!(
+            attachment_issue(
+                id,
+                Some(b"WHUT-ISP"),
+                Some("10.0.0.2".parse().unwrap()),
+                None
+            ),
+            Some(ConnectionState::GatewayChanged)
+        );
+        assert_eq!(
+            attachment_issue(id, Some(b"OTHER"), None, None),
+            Some(ConnectionState::DifferentWifi)
+        );
+    }
+
+    #[test]
+    fn observed_link_failures_cannot_probe_a_route_or_expose_a_connection() {
+        let saved = adapter("wifi", "10.0.0.1", Some(b"WHUT-ISP"), "10.0.0.5");
+        for issue in [
+            ConnectionState::WifiDisconnected,
+            ConnectionState::WifiSsidAccessDenied,
+            ConnectionState::WifiSsidUnavailable,
+            ConnectionState::Ipv4Pending,
+        ] {
+            let state = resolve_connection(&saved.identity, &[], Some(issue), |_, _| {
+                panic!("without an authorized adapter the route must not be inspected")
+            })
+            .unwrap();
+            assert_eq!(state, issue);
+            assert!(state.connection().is_none());
         }
     }
 

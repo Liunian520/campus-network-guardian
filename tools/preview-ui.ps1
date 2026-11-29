@@ -34,6 +34,7 @@ param(
     [switch]$VerifyValidation,
     [switch]$VerifyAnalytics,
     [switch]$VerifyDiagnostics,
+    [switch]$VerifyOutageRecovery,
     [switch]$LongAdapter,
     [switch]$UnbrokenAdapter,
     [switch]$DiagnoseStatus
@@ -59,10 +60,12 @@ $previewBase = Join-Path $buildDir ('preview-' + (Get-Date -Format 'yyyyMMddHHmm
 $previewSource = $previewBase + '.rs'
 $previewExe = $previewBase + '.exe'
 $uiSource = (Join-Path $workspace 'src\windows_ui.rs').Replace('\', '/')
+$recoverySource = (Join-Path $workspace 'src\recovery.rs').Replace('\', '/')
 $previewText = @'
 #![windows_subsystem = "windows"]
 #![allow(dead_code, unused_imports)]
 #[path = "__UI_SOURCE__"] mod windows_ui;
+#[path = "__RECOVERY_SOURCE__"] mod recovery;
 use std::sync::{atomic::AtomicU64, mpsc, Arc, Mutex};
 use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 #[link(name = "user32")]
@@ -103,7 +106,9 @@ fn main() {
     });
     let (tx, _rx) = mpsc::channel();
     let selected_status = std::env::var("CAMPUS_PREVIEW_STATUS");
+    let outage_fixture = std::env::var_os("CAMPUS_PREVIEW_OUTAGE_FIXTURE");
     let status: String = match selected_status.as_deref() {
+        _ if outage_fixture.is_some() => "Wi-Fi：等待固定 MAC 生效\r\n以太网：网卡已变化".into(),
         Ok("waiting") => "网络已变化，正在等待网络稳定".into(),
         Ok("wifi-mac") => "校园 Wi-Fi 随机 MAC 已关闭；等待下次连接后确认固定地址。自动认证暂缓，不主动断开当前网络。".into(),
         // Keep this distinct from real notification strings so the isolated
@@ -129,14 +134,20 @@ fn main() {
     let analytics_preference = Rc::clone(&analytics_enabled);
     let external_requested = Rc::new(Cell::new(None::<Instant>));
     let external_result = Rc::clone(&external_requested);
-    let dual = selected_status.as_deref() == Ok("dual");
+    let has_outage_fixture = outage_fixture.is_some();
+    let dual = selected_status.as_deref() == Ok("dual") || has_outage_fixture;
+    let retry_at = Instant::now() + Duration::from_secs(24);
     let diagnostics_summary = move || {
         let external = match external_result.get() {
             None => "未检测",
             Some(start) if start.elapsed() < Duration::from_millis(350) => "正在检测",
             Some(_) => "可访问",
         };
-        let wifi = format!("Wi-Fi：网络接入 已匹配 · 校园网认证 已认证\r\n运营商拨号 无需拨号 · IPv4 外网 {external} · 下次检查 约 45 秒后");
+        let wifi = if has_outage_fixture {
+            format!("Wi-Fi：网络接入 已匹配 · 校园网认证 待检查\r\n运营商拨号 待确认 · IPv4 外网 {external}")
+        } else {
+            format!("Wi-Fi：网络接入 已匹配 · 校园网认证 已认证\r\n运营商拨号 无需拨号 · IPv4 外网 {external} · 下次检查 约 45 秒后")
+        };
         if dual {
             format!("{wifi}\r\n\r\n以太网：网络接入 未连接或不可用 · 校园网认证 待检查\r\n运营商拨号 待确认 · IPv4 外网 未检测")
         } else {
@@ -147,7 +158,7 @@ fn main() {
     let result = windows_ui::run(
         windows_ui::Settings {
             adapter_id: "preview-adapter".into(),
-            secondary_adapter_id: if selected_status.as_deref() == Ok("dual") { "preview-alternative".into() } else { String::new() },
+            secondary_adapter_id: if dual { "preview-alternative".into() } else { String::new() },
             username: "demo-campus".into(),
             http_acknowledged: true,
             autostart: false,
@@ -202,6 +213,28 @@ fn main() {
             report: Box::new(move || format!("校园网守护诊断报告\r\n{}\r\n\r\n最近恢复记录\r\n{}",
                 report_summary(), "  刚刚 · Wi-Fi · 校园网认证：已认证（演示）\r\n".repeat(30))),
             check_external: Box::new(move || external_requested.set(Some(Instant::now()))),
+            recovery: Box::new(move || {
+                let Some(path) = outage_fixture.as_ref() else { return Vec::new(); };
+                if std::fs::read_to_string(path).is_ok_and(|value| value.trim() == "online") {
+                    return Vec::new();
+                }
+                vec![
+                    recovery::Notice {
+                        secondary: false,
+                        network: "Wi-Fi".into(),
+                        reason: "等待固定 MAC 生效。可在 Windows 中检查此网络的随机硬件地址。",
+                        action: Some(recovery::Action::KnownNetworks),
+                        retry_at: Some(retry_at),
+                    },
+                    recovery::Notice {
+                        secondary: true,
+                        network: "以太网".into(),
+                        reason: "已检测到另一张以太网网卡，请重新确认校园网连接。",
+                        action: Some(recovery::Action::ChooseAdapter),
+                        retry_at: None,
+                    },
+                ]
+            }),
         },
     );
     if let Err(error) = result {
@@ -210,7 +243,7 @@ fn main() {
     }
 }
 '@
-[IO.File]::WriteAllText($previewSource, $previewText.Replace('__UI_SOURCE__', $uiSource), [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($previewSource, $previewText.Replace('__UI_SOURCE__', $uiSource).Replace('__RECOVERY_SOURCE__', $recoverySource), [Text.UTF8Encoding]::new($false))
 $manifest = Get-Content -LiteralPath (Join-Path $workspace 'Cargo.toml') -Raw
 $versionMatch = [regex]::Match($manifest, '(?ms)^\[package\]\s*.*?^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
 if (-not $versionMatch.Success) { throw 'The package version is missing from Cargo.toml.' }
@@ -1049,6 +1082,108 @@ function Test-PreviewDiagnostics([IntPtr]$Window) {
     'Connection diagnostics expose each stage, refresh the fake external result, support keyboard and scroll access to history, and acknowledge preview-safe copying.'
 }
 
+function Test-PreviewOutageRecovery([IntPtr]$Window) {
+    $wifiReason = [GuardianPreviewNative]::GetDlgItem($Window, 146)
+    if ($wifiReason -eq [IntPtr]::Zero -or -not [GuardianPreviewNative]::IsWindowVisible($wifiReason)) {
+        throw 'The connection overview has no visible actionable recovery row.'
+    }
+    $wifiAction = [GuardianPreviewNative]::GetDlgItem($Window, 148)
+    $ethernetAction = [GuardianPreviewNative]::GetDlgItem($Window, 151)
+    if ((Read-PreviewControl $Window 146) -notmatch 'Wi-Fi.*固定 MAC' -or
+        (Read-PreviewControl $Window 148) -ne '管理已知网络' -or
+        (Read-PreviewControl $Window 149) -notmatch '以太网.*网卡' -or
+        (Read-PreviewControl $Window 151) -ne '重新选择网卡' -or
+        (Read-PreviewControl $Window 147) -notmatch '^\d+ 秒后自动重试$' -or
+        [GuardianPreviewNative]::IsWindowVisible([GuardianPreviewNative]::GetDlgItem($Window, 150))) {
+        throw 'Outage reasons, recovery actions or retry timing do not match the two networks.'
+    }
+
+    $settings = [GuardianPreviewNative]::GetDlgItem($Window, 302)
+    $overview = [GuardianPreviewNative]::GetDlgItem($Window, 301)
+    $username = [GuardianPreviewNative]::GetDlgItem($Window, 102)
+    [GuardianPreviewNative]::SendMessage($settings, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::SetControlText($username, 'preview-outage-draft') | Out-Null
+    [GuardianPreviewNative]::SendMessage($overview, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::SendMessage($Window, 0x28, $wifiAction, [IntPtr]1) | Out-Null
+    [GuardianPreviewNative]::PostMessage($wifiAction, 0x100, [IntPtr]9, [IntPtr]::Zero) | Out-Null
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    while ([GuardianPreviewNative]::PreviewFocus($Window) -ne $ethernetAction -and $elapsed.ElapsedMilliseconds -lt 2000) {
+        Start-Sleep -Milliseconds 40
+    }
+    if ([GuardianPreviewNative]::PreviewFocus($Window) -ne $ethernetAction) {
+        throw 'Tab from the first network action did not reach the second network action.'
+    }
+    $before = [GuardianPreviewNative+Rect]::new()
+    $client = [GuardianPreviewNative+Rect]::new()
+    [GuardianPreviewNative]::GetClientRect($Window, [ref]$client) | Out-Null
+    [GuardianPreviewNative]::MapWindowPoints($Window, [IntPtr]::Zero, [ref]$client, 2) | Out-Null
+    $ethernetReason = [GuardianPreviewNative]::GetDlgItem($Window, 149)
+    $reasonBounds = [GuardianPreviewNative+Rect]::new()
+    $elapsed.Restart()
+    do {
+        [GuardianPreviewNative]::GetWindowRect($ethernetAction, [ref]$before) | Out-Null
+        [GuardianPreviewNative]::GetWindowRect($ethernetReason, [ref]$reasonBounds) | Out-Null
+        $actionInView = $reasonBounds.Top -ge $client.Top -and $before.Top -ge $client.Top -and
+            $before.Bottom -le $client.Bottom -and $before.Right -le $client.Right
+        if (-not $actionInView) { Start-Sleep -Milliseconds 40 }
+    } while (-not $actionInView -and $elapsed.ElapsedMilliseconds -lt 2000)
+    if (-not $actionInView) {
+        throw "Keyboard focus did not reveal the reason and action. top=$($reasonBounds.Top), button=$($before.Top)..$($before.Bottom), viewport=$($client.Top)..$($client.Bottom)."
+    }
+    $previous = Read-PreviewControl $Window 147
+    $elapsed.Restart()
+    while ((Read-PreviewControl $Window 147) -eq $previous -and $elapsed.ElapsedMilliseconds -lt 3000) {
+        Start-Sleep -Milliseconds 50
+    }
+    $after = [GuardianPreviewNative+Rect]::new()
+    [GuardianPreviewNative]::GetWindowRect($ethernetAction, [ref]$after) | Out-Null
+    if ((Read-PreviewControl $Window 147) -eq $previous -or
+        [GuardianPreviewNative]::PreviewFocus($Window) -ne $ethernetAction -or
+        $before.Top -ne $after.Top -or $before.Bottom -ne $after.Bottom) {
+        throw 'The retry countdown stalled or disturbed keyboard focus/layout.'
+    }
+    $capture = Join-Path $captureDir ("overview-outage-recovery-$Dpi.png")
+    Save-PreviewWindow $Window $capture
+    Write-Output $capture
+
+    [GuardianPreviewNative]::PostMessage($ethernetAction, 0x100, [IntPtr]13, [IntPtr]::Zero) | Out-Null
+    $adapter = [GuardianPreviewNative]::GetDlgItem($Window, 135)
+    $elapsed.Restart()
+    while ([GuardianPreviewNative]::PreviewFocus($Window) -ne $adapter -and $elapsed.ElapsedMilliseconds -lt 2500) {
+        Start-Sleep -Milliseconds 40
+    }
+    if ([GuardianPreviewNative]::PreviewFocus($Window) -ne $adapter -or
+        -not [GuardianPreviewNative]::IsWindowVisible($adapter) -or
+        (Read-PreviewControl $Window 102) -ne 'preview-outage-draft') {
+        $focusId = [GuardianPreviewNative]::GetDlgCtrlID([GuardianPreviewNative]::PreviewFocus($Window))
+        $visible = [GuardianPreviewNative]::IsWindowVisible($adapter)
+        throw "The recovery shortcut did not focus the network selector and preserve the settings draft. Focus=$focusId, selector visible=$visible."
+    }
+    [GuardianPreviewNative]::SendMessage($overview, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::PostMessage($wifiAction, 0x100, [IntPtr]9, [IntPtr]::Zero) | Out-Null
+    $elapsed.Restart()
+    while ([GuardianPreviewNative]::PreviewFocus($Window) -ne $ethernetAction -and $elapsed.ElapsedMilliseconds -lt 1200) {
+        Start-Sleep -Milliseconds 40
+    }
+    if ([GuardianPreviewNative]::PreviewFocus($Window) -ne $ethernetAction) {
+        $focusId = [GuardianPreviewNative]::GetDlgCtrlID([GuardianPreviewNative]::PreviewFocus($Window))
+        throw "Could not refocus the affected network action before simulating recovery. Focus=$focusId."
+    }
+    [IO.File]::WriteAllText($outageFixturePath, 'online')
+    $elapsed.Restart()
+    while ([GuardianPreviewNative]::IsWindowVisible($wifiReason) -and $elapsed.ElapsedMilliseconds -lt 3500) {
+        Start-Sleep -Milliseconds 50
+    }
+    if ([GuardianPreviewNative]::IsWindowVisible($wifiReason) -or
+        [GuardianPreviewNative]::IsWindowVisible($ethernetAction)) {
+        throw 'Recovery controls remained visible after the connections recovered.'
+    }
+    if ([GuardianPreviewNative]::GetDlgCtrlID([GuardianPreviewNative]::PreviewFocus($Window)) -ne 201) {
+        throw 'A disappearing focused action did not return focus to Immediate Check.'
+    }
+    'The per-network recovery rows, live countdown, keyboard action, short-screen layout, draft preservation and recovery cleanup passed.'
+}
+
 function Save-PreviewWindow([IntPtr]$Window, [string]$Destination) {
     $rect = [GuardianPreviewNative+Rect]::new()
     $gotRect = if ($ClientOnly) { [GuardianPreviewNative]::GetClientRect($Window, [ref]$rect) } else { [GuardianPreviewNative]::GetWindowRect($Window, [ref]$rect) }
@@ -1080,6 +1215,8 @@ $priorScrollMode = [Environment]::GetEnvironmentVariable('CAMPUS_UI_PREVIEW_SCRO
 $priorStatus = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_STATUS')
 $priorUpdateFixture = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_UPDATE_FIXTURE')
 $updateFixturePath = Join-Path $captureDir 'update-stage.txt'
+$priorOutageFixture = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_OUTAGE_FIXTURE')
+$outageFixturePath = Join-Path $captureDir 'outage-stage.txt'
 $priorError = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_ERROR')
 $priorLongAdapter = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_LONG_ADAPTER')
 $priorUnbrokenAdapter = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_UNBROKEN_ADAPTER')
@@ -1090,6 +1227,7 @@ try {
     $env:CAMPUS_UI_PREVIEW_WORK_WIDTH = [string]$WorkAreaWidth
     if ($VerifyUpdateNotice -or $VerifyUpdateProgress) { $env:CAMPUS_UI_PREVIEW_NOTICE_HEIGHT = [string]$WindowHeight }
     if ($VerifyUpdateProgress) { $env:CAMPUS_PREVIEW_UPDATE_FIXTURE = $updateFixturePath }
+    if ($VerifyOutageRecovery) { $env:CAMPUS_PREVIEW_OUTAGE_FIXTURE = $outageFixturePath }
     if ($VerifyPageScrollbar) {
         $env:CAMPUS_UI_PREVIEW_SCROLL_MODE = if ($AlwaysShowPageScrollbar) { 'always' } else { 'auto' }
     }
@@ -1201,6 +1339,9 @@ try {
     if ($VerifyDiagnostics) {
         Test-PreviewDiagnostics $previewWindow | Write-Output
     }
+    if ($VerifyOutageRecovery) {
+        Test-PreviewOutageRecovery $previewWindow | Write-Output
+    }
     if ($DiagnoseStatus) {
         Get-PreviewStatusDiagnostics $previewWindow | Write-Output
     }
@@ -1211,6 +1352,7 @@ try {
     [Environment]::SetEnvironmentVariable('CAMPUS_UI_PREVIEW_SCROLL_MODE', $priorScrollMode)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_STATUS', $priorStatus)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_UPDATE_FIXTURE', $priorUpdateFixture)
+    [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_OUTAGE_FIXTURE', $priorOutageFixture)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_ERROR', $priorError)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_LONG_ADAPTER', $priorLongAdapter)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_UNBROKEN_ADAPTER', $priorUnbrokenAdapter)

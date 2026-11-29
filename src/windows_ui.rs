@@ -636,7 +636,7 @@ pub struct UpdateInfo {
 #[cfg(windows)]
 const APPLICATION_VERSION: &str = match option_env!("CARGO_PKG_VERSION") {
     Some(version) => version,
-    None => "0.7.1",
+    None => "0.7.2",
 };
 
 pub struct UiUpdates {
@@ -654,6 +654,7 @@ pub struct UiDiagnostics {
     pub summary: Box<dyn Fn() -> String>,
     pub report: Box<dyn Fn() -> String>,
     pub check_external: Box<dyn Fn()>,
+    pub recovery: Box<dyn Fn() -> Vec<crate::recovery::Notice>>,
 }
 
 const DISCONNECTED_LABEL: &str = "（当前未连接）";
@@ -771,6 +772,7 @@ mod win {
         UpdateState,
     };
     use super::{tray_action, TrayAction, TRAY_ICON_ID, WM_LBUTTONDBLCLK};
+    use crate::recovery::{Action, Notice};
     use std::{
         cell::{Cell, RefCell},
         ffi::c_void,
@@ -814,9 +816,15 @@ mod win {
     const WM_CTLCOLORLISTBOX: u32 = 0x134;
     const WM_ERASEBKGND: u32 = 0x14;
     const WM_DRAWITEM: u32 = 0x2b;
+    const WM_GETDLGCODE: u32 = 0x87;
+    const WM_KEYDOWN: u32 = 0x100;
+    const WM_CHAR: u32 = 0x102;
     const WM_VSCROLL: u32 = 0x115;
     const WM_MOUSEWHEEL: u32 = 0x20a;
     const WM_SIZE: u32 = 5;
+    const VK_RETURN: usize = 13;
+    const DLGC_WANTMESSAGE: isize = 0x4;
+    const BM_CLICK: u32 = 0xf5;
     const C_ADAPTER: usize = 101;
     const C_USER: usize = 102;
     const C_PASS: usize = 103;
@@ -859,6 +867,9 @@ mod win {
     const C_DIAGNOSTICS_COPY: usize = 143;
     const C_DIAGNOSTICS_REPORT: usize = 144;
     const C_DIAGNOSTICS_FEEDBACK: usize = 145;
+    const C_RECOVERY_REASON: [usize; 2] = [146, 149];
+    const C_RECOVERY_COUNTDOWN: [usize; 2] = [147, 150];
+    const C_RECOVERY_ACTION: [usize; 2] = [148, 151];
     const C_NAV_OVERVIEW: usize = 301;
     const C_NAV_SETTINGS: usize = 302;
     const C_AUTHOR: usize = 303;
@@ -1587,6 +1598,7 @@ mod win {
         update_card: Cell<Option<UpdateCardStatus>>,
         analytics: UiAnalytics,
         diagnostics: UiDiagnostics,
+        recovery_notices: RefCell<[Option<Notice>; 2]>,
         history_open: Cell<bool>,
         generation: Arc<AtomicU64>,
         gate: Arc<Mutex<()>>,
@@ -1877,7 +1889,8 @@ mod win {
                     | C_ANALYTICS_DISCLOSURE
                     | C_DIAGNOSTICS_FEEDBACK
                     | C_ABOUT
-            ) {
+            ) || C_RECOVERY_COUNTDOWN.contains(&id)
+            {
                 SMALL_FONT
             } else {
                 UI_FONT
@@ -1899,7 +1912,7 @@ mod win {
                 })
             });
             SetWindowTheme(child, wide("Explorer").as_ptr(), null());
-            if class == "BUTTON" && style & 0xf == 0xb {
+            if class == "BUTTON" && (style & 0xf == 0xb || C_RECOVERY_ACTION.contains(&id)) {
                 SetWindowSubclass(child, Some(button_proc), 1, 0);
             } else if class == "EDIT" || class == "COMBOBOX" {
                 SetWindowSubclass(child, Some(input_proc), 1, 0);
@@ -1917,6 +1930,21 @@ mod win {
         _: usize,
         _: usize,
     ) -> isize {
+        if w == VK_RETURN && C_RECOVERY_ACTION.contains(&(GetDlgCtrlID(h) as usize)) {
+            match m {
+                WM_GETDLGCODE => return DefSubclassProc(h, m, w, l) | DLGC_WANTMESSAGE,
+                WM_KEYDOWN => {
+                    // Owner-drawn buttons do not supply a dialog default action.
+                    // Activate this focused button on the initial Enter keydown.
+                    if l & (1 << 30) == 0 {
+                        SendMessageW(h, BM_CLICK, 0, 0);
+                    }
+                    return 0;
+                }
+                WM_CHAR => return 0,
+                _ => {}
+            }
+        }
         if m == 0x200 {
             if HOVERED_BUTTON != h {
                 if HOVERED_BUTTON != 0 {
@@ -2122,6 +2150,59 @@ mod win {
             }
         });
     }
+    unsafe fn place_recovery_rows(h: Handle, mut y: i32) -> i32 {
+        let Some(app) = app() else {
+            return y;
+        };
+        let recovery = app.recovery_notices.borrow();
+        for (slot, notice) in recovery.iter().enumerate() {
+            let reason = C_RECOVERY_REASON[slot];
+            let countdown = C_RECOVERY_COUNTDOWN[slot];
+            let action = C_RECOVERY_ACTION[slot];
+            let Some(notice) = notice else {
+                for id in [reason, countdown, action] {
+                    set_control_bounds(id, 216, y, 496, 0);
+                }
+                continue;
+            };
+            let action_height = if notice.action.is_some() { 36 } else { 0 };
+            let inline_action = action_height > 0 && PANEL_WIDTH.content_span(496) >= 392;
+            let text_width = if inline_action { 312 } else { 496 };
+            let reason_height = measured_height(h, &text(h, reason), UI_FONT, text_width).max(20);
+            let countdown_height = if notice.retry_at.is_some() { 24 } else { 0 };
+            let text_height = reason_height + countdown_height;
+            set_control_bounds(reason, 216, y, text_width, reason_height);
+            set_control_bounds(
+                countdown,
+                216,
+                y + reason_height + 4,
+                text_width,
+                countdown_height.saturating_sub(4),
+            );
+            if inline_action {
+                let row_height = text_height.max(action_height);
+                set_control_bounds(
+                    action,
+                    544,
+                    y + (row_height - action_height) / 2,
+                    168,
+                    action_height,
+                );
+                y += row_height + 16;
+            } else {
+                let button_gap = if action_height > 0 { 8 } else { 0 };
+                set_control_bounds(
+                    action,
+                    216,
+                    y + text_height + button_gap,
+                    496,
+                    action_height,
+                );
+                y += text_height + button_gap + action_height + 16;
+            }
+        }
+        y
+    }
     unsafe fn update_overview_layout(h: Handle) {
         let viewport = viewport_height(h);
         let status_limit = if viewport < COMPACT_OVERVIEW_HEIGHT {
@@ -2137,7 +2218,7 @@ mod win {
             measured_height(h, &text(h, C_NETWORK_DESC), SMALL_FONT, 496).max(20);
         let diagnostics_y = DIAGNOSTICS_TOP + HERO_EXTRA;
         let summary_height = DIAGNOSTICS_SUMMARY_HEIGHT;
-        let summary_y = diagnostics_y + 48;
+        let summary_y = place_recovery_rows(h, diagnostics_y + 48);
         let actions_y = summary_y + summary_height + 12;
         let feedback = text(h, C_DIAGNOSTICS_FEEDBACK);
         let feedback_height = measured_height(h, &feedback, SMALL_FONT, 496);
@@ -2412,7 +2493,11 @@ mod win {
                 let visible = (item.page == 0 || item.page == ACTIVE_PAGE)
                     && (!matches!(id, C_AUTHOR | C_UPDATE | C_ABOUT) || footer_visible)
                     && !(compact_overview && matches!(id, C_SUBTITLE | C_STATUS_LABEL))
-                    && (id != C_DIAGNOSTICS_REPORT || history_open);
+                    && (id != C_DIAGNOSTICS_REPORT || history_open)
+                    && (item.h > 0
+                        || ![C_RECOVERY_REASON, C_RECOVERY_COUNTDOWN, C_RECOVERY_ACTION]
+                            .iter()
+                            .any(|group| group.contains(&id)));
                 ShowWindow(item.hwnd, if visible { 5 } else { 0 });
                 let offset = if item.page == 0 { 0 } else { SCROLL_OFFSET };
                 let (x, y, width, height) = match id {
@@ -2690,6 +2775,7 @@ mod win {
         }
     }
     unsafe fn refresh_diagnostics(h: Handle, app: &App) -> bool {
+        let recovery_changed = refresh_recovery(h, app);
         let summary = (app.diagnostics.summary)();
         let summary = if summary.is_empty() {
             "等待首次诊断。"
@@ -2737,7 +2823,112 @@ mod win {
                 );
             }
         }
-        previous_height != DIAGNOSTICS_SUMMARY_HEIGHT
+        recovery_changed || previous_height != DIAGNOSTICS_SUMMARY_HEIGHT
+    }
+    unsafe fn refresh_recovery(h: Handle, app: &App) -> bool {
+        let mut notices = [None, None];
+        for notice in (app.diagnostics.recovery)() {
+            let slot = usize::from(notice.secondary);
+            notices[slot] = Some(notice);
+        }
+        // Window text and focus can synchronously send messages back to the
+        // parent. Release the state borrow before calling Win32.
+        let previous = app.recovery_notices.replace(notices.clone());
+        let now = Instant::now();
+        let mut relayout = false;
+        let mut focus_lost = false;
+        for (slot, (old, new)) in previous.iter().zip(&notices).enumerate() {
+            let old = old.as_ref();
+            let new = new.as_ref();
+            let old_reason = old.map(|notice| (&notice.network, notice.reason));
+            let reason = new.map(|notice| (&notice.network, notice.reason));
+            if old_reason != reason {
+                let label = reason.map_or_else(String::new, |(network, reason)| {
+                    format!("{network} · {reason}")
+                });
+                SetWindowTextW(
+                    GetDlgItem(h, C_RECOVERY_REASON[slot] as i32),
+                    wide(&label).as_ptr(),
+                );
+                relayout = true;
+            }
+            let old_action = old.and_then(|notice| notice.action);
+            let action = new.and_then(|notice| notice.action);
+            if old_action != action {
+                let button = GetDlgItem(h, C_RECOVERY_ACTION[slot] as i32);
+                focus_lost |= GetFocus() == button;
+                SetWindowTextW(button, wide(action.map_or("", Action::label)).as_ptr());
+                relayout = true;
+            }
+            let countdown = new.and_then(|notice| notice.countdown(now));
+            if old.is_some_and(|notice| notice.retry_at.is_some())
+                != new.is_some_and(|notice| notice.retry_at.is_some())
+            {
+                relayout = true;
+            }
+            let countdown = countdown.as_deref().unwrap_or_default();
+            if text(h, C_RECOVERY_COUNTDOWN[slot]) != countdown {
+                SetWindowTextW(
+                    GetDlgItem(h, C_RECOVERY_COUNTDOWN[slot] as i32),
+                    wide(countdown).as_ptr(),
+                );
+            }
+        }
+        if focus_lost {
+            SetFocus(GetDlgItem(h, M_CHECK as i32));
+            ensure_focus_visible(h);
+        }
+        relayout
+    }
+    unsafe fn run_recovery_action(h: Handle, id: usize) {
+        let Some(app) = app() else {
+            return;
+        };
+        let Some(slot) = C_RECOVERY_ACTION.iter().position(|&control| control == id) else {
+            return;
+        };
+        let action = app.recovery_notices.borrow()[slot]
+            .as_ref()
+            .and_then(|notice| notice.action);
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            Action::ChooseAdapter | Action::Credentials => {
+                show_page(h, 2);
+                let field = match action {
+                    Action::Credentials => C_USER,
+                    _ if slot == 1 => C_SECONDARY_ADAPTER,
+                    _ => C_ADAPTER,
+                };
+                SetFocus(GetDlgItem(h, field as i32));
+                ensure_focus_visible(h);
+            }
+            Action::CheckNow => {
+                let _ = app.tx.send(Event::CheckNow);
+            }
+            _ => {
+                if cfg!(debug_assertions) && std::env::var_os("CAMPUS_UI_PREVIEW_DPI").is_some() {
+                    return;
+                }
+                let destination = action
+                    .settings_uri()
+                    .or_else(|| (action == Action::Portal).then_some(PORTAL));
+                if let Some(destination) = destination {
+                    if ShellExecuteW(
+                        h,
+                        wide("open").as_ptr(),
+                        wide(destination).as_ptr(),
+                        null(),
+                        null(),
+                        1,
+                    ) <= 32
+                    {
+                        alert(h, "无法打开对应页面。请从 Windows 设置或浏览器手动进入。");
+                    }
+                }
+            }
+        }
     }
     unsafe fn copy_to_clipboard(h: Handle, report: &str) -> bool {
         const GMEM_MOVEABLE: u32 = 0x0002;
@@ -3314,7 +3505,10 @@ mod win {
         MapWindowPoints(0, h, (&mut control as *mut Rect).cast(), 2);
         let margin = scale_for_dpi(8, UI_DPI);
         let focus_id = GetDlgCtrlID(focus) as usize;
-        let companion = if focus_id == C_ANALYTICS {
+        let companion = if let Some(slot) = C_RECOVERY_ACTION.iter().position(|&id| id == focus_id)
+        {
+            C_RECOVERY_REASON[slot]
+        } else if focus_id == C_ANALYTICS {
             C_ANALYTICS_DISCLOSURE
         } else if focus_id == C_DIAGNOSTICS_HISTORY
             && app().is_some_and(|app| app.history_open.get())
@@ -3659,7 +3853,9 @@ mod win {
             &item.rect,
             if navigation || footer {
                 SIDEBAR_BRUSH
-            } else if matches!(id, C_DIAGNOSTICS_HISTORY | C_DIAGNOSTICS_COPY) {
+            } else if matches!(id, C_DIAGNOSTICS_HISTORY | C_DIAGNOSTICS_COPY)
+                || C_RECOVERY_ACTION.contains(&id)
+            {
                 CARD_BRUSH
             } else {
                 BACKGROUND_BRUSH
@@ -3947,7 +4143,8 @@ mod win {
                         | M_CHECK_EXTERNAL
                         | C_DIAGNOSTICS_HISTORY
                         | C_DIAGNOSTICS_COPY
-                ) {
+                ) || C_RECOVERY_ACTION.contains(&(item.control_id as usize))
+                {
                     draw_button(item);
                     1
                 } else {
@@ -3972,7 +4169,7 @@ mod win {
                         | C_ADAPTER_DETAIL
                         | C_ANALYTICS_DISCLOSURE
                         | C_DIAGNOSTICS_FEEDBACK
-                );
+                ) || C_RECOVERY_COUNTDOWN.contains(&id);
                 let on_background = matches!(
                     id,
                     C_TITLE
@@ -4202,6 +4399,9 @@ mod win {
                         if let Some(app) = app() {
                             copy_diagnostics(h, app);
                         }
+                    }
+                    id if notification == 0 && C_RECOVERY_ACTION.contains(&id) => {
+                        run_recovery_action(h, id);
                     }
                     M_SETTINGS => {
                         open_panel(h, 2);
@@ -4498,6 +4698,41 @@ mod win {
                 24,
                 C_DIAGNOSTICS_TITLE,
             );
+            for slot in 0..C_RECOVERY_REASON.len() {
+                control(
+                    h,
+                    "STATIC",
+                    "",
+                    0,
+                    216,
+                    368,
+                    496,
+                    0,
+                    C_RECOVERY_REASON[slot],
+                );
+                control(
+                    h,
+                    "STATIC",
+                    "",
+                    0,
+                    216,
+                    392,
+                    496,
+                    0,
+                    C_RECOVERY_COUNTDOWN[slot],
+                );
+                control(
+                    h,
+                    "BUTTON",
+                    "",
+                    WS_TABSTOP | button_style,
+                    544,
+                    368,
+                    168,
+                    0,
+                    C_RECOVERY_ACTION[slot],
+                );
+            }
             control(
                 h,
                 "STATIC",
@@ -4874,6 +5109,7 @@ mod win {
                 update_card: Cell::new(None),
                 analytics,
                 diagnostics,
+                recovery_notices: RefCell::new([None, None]),
                 history_open: Cell::new(false),
                 generation,
                 gate,
