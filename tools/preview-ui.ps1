@@ -3,9 +3,10 @@
 Build and capture an isolated native UI with fake data, without running the worker.
 .DESCRIPTION
 The preview lives off screen and does not receive foreground focus. Validation
-checks may click Save only with deliberately invalid fake fields that return
-before any credential, registry, or controller transaction. It never clicks
-Delete or the portal link. Diagnostic buttons use fake data and do not perform
+checks use invalid fake fields. The opt-in route authorization check exercises
+Save with a simulated controller and authorization callback, without touching
+credentials or the registry. It never clicks Delete or the portal link.
+Diagnostic buttons use fake data and do not perform
 network operations or write to the clipboard. Captures use PrintWindow rather
 than the desktop so other applications and real account data are excluded.
 The matching preview PID is always closed, including on screenshot failure.
@@ -35,6 +36,7 @@ param(
     [switch]$VerifyAnalytics,
     [switch]$VerifyDiagnostics,
     [switch]$VerifyOutageRecovery,
+    [switch]$VerifyRouteElevation,
     [switch]$LongAdapter,
     [switch]$UnbrokenAdapter,
     [switch]$DiagnoseStatus
@@ -67,7 +69,7 @@ $previewText = @'
 #[path = "__UI_SOURCE__"] mod windows_ui;
 #[path = "__RECOVERY_SOURCE__"] mod recovery;
 use std::sync::{atomic::AtomicU64, mpsc, Arc, Mutex};
-use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+use std::{cell::Cell, io::Write, path::{Path, PathBuf}, rc::Rc, time::{Duration, Instant}};
 #[link(name = "user32")]
 extern "system" {
     fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, parameter: isize) -> i32;
@@ -95,6 +97,27 @@ fn update_fixture() -> Option<(&'static str, &'static str, Option<(u64, u64)>)> 
     };
     Some(fixture)
 }
+fn save_fixture() -> Option<PathBuf> {
+    std::env::var_os("CAMPUS_PREVIEW_SAVE_FIXTURE").map(PathBuf::from)
+}
+fn record_save_fixture(fixture: &Path, event: &str) {
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(fixture.join("events.txt")) {
+        let _ = writeln!(log, "{event}");
+    }
+}
+fn request_preview_elevation(_: isize) -> Result<(), &'static str> {
+    let fixture = save_fixture().ok_or("隔离预览未配置授权响应。")?;
+    record_save_fixture(&fixture, "request");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        match std::fs::read_to_string(fixture.join("authorization.txt")).as_deref().map(str::trim) {
+            Ok("declined") => return Err("已取消 Windows 授权。"),
+            Ok("accepted") => return Ok(()),
+            _ => std::thread::sleep(Duration::from_millis(35)),
+        }
+    }
+    Err("隔离预览未收到授权响应。")
+}
 fn main() {
     // Deliberately omit main.rs, the network worker, configuration loading,
     // single-instance handling, credential reads, and registry reads.
@@ -104,7 +127,37 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_secs(30));
         unsafe { EnumWindows(close_preview_window, std::process::id() as isize); }
     });
-    let (tx, _rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let mut fixture_worker = None;
+    let retained_receiver = if let Some(fixture) = save_fixture() {
+        fixture_worker = Some(std::thread::spawn(move || {
+            while let Ok(event) = rx.recv() {
+                match event {
+                    windows_ui::Event::SettingsSaved(settings, response) => {
+                        let status = if std::fs::read_to_string(fixture.join("save.txt")).is_ok_and(|mode| mode.trim() == "fail") {
+                            record_save_fixture(&fixture, "save-failed");
+                            Err("隔离预览：保存失败。".to_string())
+                        } else if settings.secondary_adapter_id.is_empty() {
+                            record_save_fixture(&fixture, "saved-single");
+                            Ok(false)
+                        } else {
+                            record_save_fixture(&fixture, "saved-dual");
+                            Ok(true)
+                        };
+                        let _ = response.send(status);
+                    }
+                    windows_ui::Event::Quit => {
+                        record_save_fixture(&fixture, "quit");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }));
+        None
+    } else {
+        Some(rx)
+    };
     let selected_status = std::env::var("CAMPUS_PREVIEW_STATUS");
     let outage_fixture = std::env::var_os("CAMPUS_PREVIEW_OUTAGE_FIXTURE");
     let status: String = match selected_status.as_deref() {
@@ -236,7 +289,10 @@ fn main() {
                 ]
             }),
         },
+        request_preview_elevation,
     );
+    drop(retained_receiver);
+    if let Some(worker) = fixture_worker { let _ = worker.join(); }
     if let Err(error) = result {
         std::fs::write(std::env::var_os("CAMPUS_PREVIEW_ERROR").unwrap_or_default(), error).ok();
         std::process::exit(1);
@@ -1247,6 +1303,77 @@ function Save-PreviewWindow([IntPtr]$Window, [string]$Destination) {
     }
 }
 
+function Test-PreviewRouteElevation([IntPtr]$Window, [string]$Fixture) {
+    $settings = [GuardianPreviewNative]::GetDlgItem($Window, 302)
+    $overview = [GuardianPreviewNative]::GetDlgItem($Window, 301)
+    $save = [GuardianPreviewNative]::GetDlgItem($Window, 106)
+    $second = [GuardianPreviewNative]::GetDlgItem($Window, 135)
+    $consent = [GuardianPreviewNative]::GetDlgItem($Window, 104)
+    $tracePath = Join-Path $Fixture 'events.txt'
+
+    function Submit-Save([int]$SecondNetwork) {
+        [GuardianPreviewNative]::SendMessage($settings, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        [GuardianPreviewNative]::SendMessage([GuardianPreviewNative]::GetDlgItem($Window, 101), 0x14e, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        [GuardianPreviewNative]::SendMessage($second, 0x14e, [IntPtr]$SecondNetwork, [IntPtr]::Zero) | Out-Null
+        [GuardianPreviewNative]::SetControlText([GuardianPreviewNative]::GetDlgItem($Window, 102), 'demo-campus') | Out-Null
+        [GuardianPreviewNative]::SetControlText([GuardianPreviewNative]::GetDlgItem($Window, 103), 'fixture-password') | Out-Null
+        [GuardianPreviewNative]::SendMessage($consent, 0xf1, [IntPtr]1, [IntPtr]::Zero) | Out-Null
+        [GuardianPreviewNative]::SendMessage($save, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    }
+
+    Set-Content -LiteralPath (Join-Path $Fixture 'save.txt') -Value 'fail'
+    Submit-Save 2
+    if ((Read-PreviewControl $Window 131) -notmatch '保存失败' -or (Get-Content -LiteralPath $tracePath -Raw) -match 'request') {
+        throw 'An unsuccessful settings transaction triggered authorization or lost its save feedback.'
+    }
+    Set-Content -LiteralPath (Join-Path $Fixture 'save.txt') -Value 'ok'
+    Submit-Save 0
+    if ((Read-PreviewControl $Window 121) -notmatch '设置已保存' -or (Get-Content -LiteralPath $tracePath -Raw) -match 'request') {
+        throw 'A normal single-network save did not complete without requesting permission.'
+    }
+    Submit-Save 2
+    if ([GuardianPreviewNative]::IsWindowEnabled($save) -or (Read-PreviewControl $Window 121) -notmatch 'Windows 授权窗口') {
+        throw 'The native form did not show and gate the pending authorization.'
+    }
+    [GuardianPreviewNative]::SendMessage($settings, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::SendMessage($Window, 0x111, [IntPtr]106, $save) | Out-Null
+    [GuardianPreviewNative]::SendMessage($Window, 0x111, [IntPtr]204, [IntPtr]::Zero) | Out-Null
+    [GuardianPreviewNative]::SendMessage($overview, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Set-Content -LiteralPath (Join-Path $Fixture 'authorization.txt') -Value 'declined'
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        if ((Read-PreviewControl $Window 121) -match '尚未应用') { break }
+        Start-Sleep -Milliseconds 90
+    }
+    $declined = Read-PreviewControl $Window 121
+    $events = @(Get-Content -LiteralPath $tracePath)
+    if ($declined -notmatch '设置已保存' -or $declined -notmatch '已取消 Windows 授权' -or $declined -notmatch '尚未应用' -or
+        -not [GuardianPreviewNative]::IsWindowEnabled($save) -or ($events -join ',') -ne 'save-failed,saved-single,saved-dual,request') {
+        throw "Declined authorization did not preserve the running app and successful save. Events: $($events -join ',')"
+    }
+    $noticeBounds = [GuardianPreviewNative+Rect]::new()
+    $clientBounds = [GuardianPreviewNative+Rect]::new()
+    [GuardianPreviewNative]::GetWindowRect([GuardianPreviewNative]::GetDlgItem($Window, 121), [ref]$noticeBounds) | Out-Null
+    [GuardianPreviewNative]::GetClientRect($Window, [ref]$clientBounds) | Out-Null
+    [GuardianPreviewNative]::MapWindowPoints($Window, [IntPtr]::Zero, [ref]$clientBounds, 2) | Out-Null
+    if ($noticeBounds.Top -lt $clientBounds.Top -or $noticeBounds.Bottom -gt $clientBounds.Bottom) {
+        throw 'The authorization cancellation is outside the visible overview viewport.'
+    }
+    $capture = Join-Path $captureDir ("route-authorization-declined-$Dpi.png")
+    Save-PreviewWindow $Window $capture
+    Write-Output $capture
+    Set-Content -LiteralPath (Join-Path $Fixture 'authorization.txt') -Value 'waiting'
+    Submit-Save 2
+    Set-Content -LiteralPath (Join-Path $Fixture 'authorization.txt') -Value 'accepted'
+    if (-not $previewProcess.WaitForExit(3000) -or $previewProcess.ExitCode -ne 0) {
+        throw 'Accepted authorization did not gracefully exit the preview instance.'
+    }
+    $acceptedEvents = @(Get-Content -LiteralPath $tracePath)
+    if (($acceptedEvents -join ',') -ne 'save-failed,saved-single,saved-dual,request,saved-dual,request,quit') {
+        throw "Save, authorization, and quit occurred out of order: $($acceptedEvents -join ',')"
+    }
+    'Route authorization fixture passed failed save, normal save, delayed and duplicate requests, denial, and accepted handoff.'
+}
+
 $previewProcess = $null
 $previewWindow = [IntPtr]::Zero
 $priorDpi = [Environment]::GetEnvironmentVariable('CAMPUS_UI_PREVIEW_DPI')
@@ -1258,6 +1385,8 @@ $priorUpdateFixture = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_UPDA
 $updateFixturePath = Join-Path $captureDir 'update-stage.txt'
 $priorOutageFixture = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_OUTAGE_FIXTURE')
 $outageFixturePath = Join-Path $captureDir 'outage-stage.txt'
+$priorSaveFixture = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_SAVE_FIXTURE')
+$saveFixtureDir = Join-Path $captureDir 'save-fixture'
 $priorError = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_ERROR')
 $priorLongAdapter = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_LONG_ADAPTER')
 $priorUnbrokenAdapter = [Environment]::GetEnvironmentVariable('CAMPUS_PREVIEW_UNBROKEN_ADAPTER')
@@ -1269,6 +1398,10 @@ try {
     if ($VerifyUpdateNotice -or $VerifyUpdateProgress) { $env:CAMPUS_UI_PREVIEW_NOTICE_HEIGHT = [string]$WindowHeight }
     if ($VerifyUpdateProgress) { $env:CAMPUS_PREVIEW_UPDATE_FIXTURE = $updateFixturePath }
     if ($VerifyOutageRecovery) { $env:CAMPUS_PREVIEW_OUTAGE_FIXTURE = $outageFixturePath }
+    if ($VerifyRouteElevation) {
+        New-Item -ItemType Directory -Path $saveFixtureDir | Out-Null
+        $env:CAMPUS_PREVIEW_SAVE_FIXTURE = $saveFixtureDir
+    }
     if ($VerifyPageScrollbar) {
         $env:CAMPUS_UI_PREVIEW_SCROLL_MODE = if ($AlwaysShowPageScrollbar) { 'always' } else { 'auto' }
     }
@@ -1388,6 +1521,9 @@ try {
     if ($DiagnoseStatus) {
         Get-PreviewStatusDiagnostics $previewWindow | Write-Output
     }
+    if ($VerifyRouteElevation) {
+        Test-PreviewRouteElevation $previewWindow $saveFixtureDir | Write-Output
+    }
 } finally {
     [Environment]::SetEnvironmentVariable('CAMPUS_UI_PREVIEW_DPI', $priorDpi)
     [Environment]::SetEnvironmentVariable('CAMPUS_UI_PREVIEW_WORK_WIDTH', $priorWidth)
@@ -1396,6 +1532,7 @@ try {
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_STATUS', $priorStatus)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_UPDATE_FIXTURE', $priorUpdateFixture)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_OUTAGE_FIXTURE', $priorOutageFixture)
+    [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_SAVE_FIXTURE', $priorSaveFixture)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_ERROR', $priorError)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_LONG_ADAPTER', $priorLongAdapter)
     [Environment]::SetEnvironmentVariable('CAMPUS_PREVIEW_UNBROKEN_ADAPTER', $priorUnbrokenAdapter)

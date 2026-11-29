@@ -1,6 +1,6 @@
 mod archive;
 mod download;
-mod handoff;
+pub(crate) mod handoff;
 mod stage;
 
 use download::{DownloadProgress, RetryReason};
@@ -303,6 +303,9 @@ fn check_once(publish: &mut Publish<'_>) -> io::Result<()> {
     publish(CheckEvent::Progress("正在校验并准备更新"));
     let mut locked = stage.lock_file()?;
     download::verify(&verified, &mut locked)?;
+    // A checked update can wait until the active UAC handoff completes.
+    let _restart = crate::restart::reserve()
+        .ok_or_else(|| io::Error::other("a route authorization handoff is in progress"))?;
     let args = installer_args(directory, portable);
     publish(CheckEvent::Installing);
     if elevated {

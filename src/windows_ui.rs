@@ -417,7 +417,7 @@ mod tests {
             },
             || {
                 calls.borrow_mut().push("commit");
-                Err("config failed".into())
+                Err::<(), _>("config failed".into())
             },
             || {
                 calls.borrow_mut().push("restore");
@@ -426,6 +426,15 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(*calls.borrow(), vec!["apply", "commit", "restore"]);
+    }
+    #[test]
+    fn settings_transaction_returns_the_saved_route_permission_decision() {
+        let result = super::settings_transaction(
+            || Ok(()),
+            || Ok(true),
+            || panic!("successful save must preserve the new settings"),
+        );
+        assert_eq!(result, Ok(true));
     }
     #[test]
     fn settings_failure_explains_how_to_resume() {
@@ -483,13 +492,13 @@ fn status_message(line: &str) -> &str {
 fn settings_failure_message(error: &str) -> String {
     format!("{error}\n自动操作已暂停，请重新保存设置后恢复。")
 }
-fn settings_transaction(
+fn settings_transaction<T>(
     apply: impl FnOnce() -> Result<(), String>,
-    commit: impl FnOnce() -> Result<(), String>,
+    commit: impl FnOnce() -> Result<T, String>,
     restore: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<T, String> {
     match apply().and_then(|()| commit()) {
-        Ok(()) => Ok(()),
+        Ok(saved) => Ok(saved),
         Err(error) => match restore() {
             Ok(()) => Err(error),
             Err(restore_error) => Err(format!("{error}；恢复原设置失败：{restore_error}")),
@@ -636,7 +645,7 @@ pub struct UpdateInfo {
 #[cfg(windows)]
 const APPLICATION_VERSION: &str = match option_env!("CARGO_PKG_VERSION") {
     Some(version) => version,
-    None => "0.7.3",
+    None => "0.7.4",
 };
 
 pub struct UiUpdates {
@@ -730,7 +739,7 @@ fn adapter_options(
 #[derive(Clone, Debug)]
 pub enum Event {
     CheckNow,
-    SettingsSaved(Settings, std::sync::mpsc::Sender<Result<(), String>>),
+    SettingsSaved(Settings, std::sync::mpsc::Sender<Result<bool, String>>),
     SettingsFailed,
     CredentialsDeleted,
     NetworkChanged(u64),
@@ -1095,6 +1104,7 @@ mod win {
         fn DispatchMessageW(m: *const Msg) -> isize;
         fn ShowWindow(h: Handle, n: i32) -> i32;
         fn IsWindowVisible(h: Handle) -> i32;
+        fn EnableWindow(h: Handle, enabled: i32) -> i32;
         fn SetForegroundWindow(h: Handle) -> i32;
         fn DestroyWindow(h: Handle) -> i32;
         fn PostQuitMessage(code: i32);
@@ -1594,6 +1604,8 @@ mod win {
             }
         }
     }
+    type RouteElevationResult = Result<(), &'static str>;
+
     struct App {
         settings: RefCell<Settings>,
         adapters: RefCell<Vec<Adapter>>,
@@ -1612,6 +1624,8 @@ mod win {
         history_open: Cell<bool>,
         generation: Arc<AtomicU64>,
         gate: Arc<Mutex<()>>,
+        request_route_elevation: fn(Handle) -> RouteElevationResult,
+        route_elevation: RefCell<Option<mpsc::Receiver<RouteElevationResult>>>,
     }
     fn invalidate_inflight(app: &App) -> Result<(), String> {
         let _guard = app.gate.lock().map_err(|_| "网络操作锁异常".to_string())?;
@@ -1659,6 +1673,7 @@ mod win {
     static mut NETWORK_TEXT_HEIGHT: i32 = 28;
     static mut NETWORK_DETAIL_HEIGHT: i32 = 20;
     static mut OVERVIEW_HEIGHT: i32 = CONTENT_HEIGHT;
+    static mut OVERVIEW_NOTICE_SPACE: i32 = 0;
     static mut FORM_SHIFT: i32 = 0;
     static mut FORM_NETWORK_EXTRA: i32 = NETWORK_FIELD_ROW_HEIGHT;
     static mut FORM_ERROR_FIELD: usize = 0;
@@ -2222,7 +2237,15 @@ mod win {
         NETWORK_TEXT_HEIGHT = measured_height(h, &text(h, C_NETWORK_VALUE), UI_FONT, 496).max(28);
         NETWORK_DETAIL_HEIGHT =
             measured_height(h, &text(h, C_NETWORK_DESC), SMALL_FONT, 496).max(20);
-        let network_y = OVERVIEW_NETWORK_TOP + HERO_EXTRA;
+        let notice = text(h, C_OVERVIEW_HINT);
+        let notice_height = measured_height(h, &notice, SMALL_FONT, 544);
+        let notice_y = OVERVIEW_NETWORK_TOP + HERO_EXTRA;
+        OVERVIEW_NOTICE_SPACE = if notice_height > 0 {
+            notice_height + 16
+        } else {
+            0
+        };
+        let network_y = notice_y + OVERVIEW_NOTICE_SPACE;
         let network_height = 76 + NETWORK_TEXT_HEIGHT + NETWORK_DETAIL_HEIGHT;
         set_control_bounds(C_STATUS, 216, 180, 496, status_height);
         let (check_width, portal_width) = if PANEL_WIDTH.content_span(544) < 336 {
@@ -2253,23 +2276,8 @@ mod win {
             496,
             NETWORK_DETAIL_HEIGHT,
         );
-        let notice = text(h, C_OVERVIEW_HINT);
-        let notice_height = measured_height(h, &notice, SMALL_FONT, 544);
-        set_control_bounds(
-            C_OVERVIEW_HINT,
-            192,
-            network_y + network_height + 16,
-            544,
-            notice_height,
-        );
-        let footer_y = network_y
-            + network_height
-            + 24
-            + if notice_height > 0 {
-                notice_height + 8
-            } else {
-                0
-            };
+        set_control_bounds(C_OVERVIEW_HINT, 192, notice_y, 544, notice_height);
+        let footer_y = network_y + network_height + 24;
         let footer_height = measured_height(h, &text(h, C_FOOTER), SMALL_FONT, 544).max(44);
         set_control_bounds(C_FOOTER, 192, footer_y, 544, footer_height);
         OVERVIEW_HEIGHT = footer_y + footer_height + 24;
@@ -3010,8 +3018,91 @@ mod win {
         update_diagnostics_layout(h);
         ensure_focus_visible(h);
     }
+    fn preview_saves_enabled() -> bool {
+        cfg!(debug_assertions)
+            && std::env::var_os("CAMPUS_PREVIEW_SAVE_FIXTURE").is_some()
+            && std::env::current_exe().ok().is_some_and(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("preview-"))
+            })
+    }
+
+    unsafe fn show_save_notice(h: Handle, message: &str) {
+        SetWindowTextW(
+            GetDlgItem(h, C_OVERVIEW_HINT as i32),
+            wide(message).as_ptr(),
+        );
+        if ACTIVE_PAGE == PAGE_OVERVIEW {
+            update_overview_layout(h);
+            reveal_control(h, C_OVERVIEW_HINT);
+        }
+    }
+
+    fn unapplied_route_message(reason: &str) -> String {
+        format!("设置已保存。{reason}\r\n无线优先、有线兜底尚未应用。")
+    }
+
+    unsafe fn set_save_controls_enabled(h: Handle, enabled: bool) {
+        for id in [C_SAVE, C_DELETE] {
+            EnableWindow(GetDlgItem(h, id as i32), i32::from(enabled));
+        }
+    }
+
+    unsafe fn begin_route_elevation(h: Handle, app: &App) -> RouteElevationResult {
+        if (app.update.status)() == UpdateState::Installing {
+            return Err("正在安装更新，请在更新完成后重新保存设置。");
+        }
+        let request = app.request_route_elevation;
+        let (send, receive) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("route-authorization".into())
+            .spawn(move || {
+                let _ = send.send(request(h));
+            })
+            .map_err(|_| "无法请求 Windows 授权，请重新保存设置。")?;
+        *app.route_elevation.borrow_mut() = Some(receive);
+        set_save_controls_enabled(h, false);
+        Ok(())
+    }
+
+    unsafe fn poll_route_elevation(h: Handle, app: &App) -> bool {
+        let result = {
+            let mut pending = app.route_elevation.borrow_mut();
+            let Some(receiver) = pending.as_ref() else {
+                return false;
+            };
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => Err("无法完成 Windows 授权。"),
+            };
+            *pending = None;
+            result
+        };
+        match result {
+            Ok(()) => {
+                DestroyWindow(h);
+                true
+            }
+            Err(reason) => {
+                set_save_controls_enabled(h, true);
+                let message = unapplied_route_message(reason);
+                show_save_notice(h, &message);
+                if ACTIVE_PAGE == PAGE_SETTINGS {
+                    form_feedback(h, &message, 0);
+                    reveal_control(h, C_FORM_FEEDBACK);
+                }
+                false
+            }
+        }
+    }
+
     unsafe fn save_form(h: Handle) {
         if let Some(app) = app() {
+            if app.route_elevation.borrow().is_some() {
+                return;
+            }
             let (id, secondary_id) = {
                 let adapters = app.adapters.borrow();
                 let selected = |field| {
@@ -3046,7 +3137,10 @@ mod win {
                 form_feedback(h, "更换账号时请重新填写该账号的密码。", C_PASS);
                 return;
             }
-            let old_password = if old_username.is_empty() {
+            // Native preview exercises the save transaction with a fake controller.
+            // It never reads or writes real credentials or startup registration.
+            let preview = preview_saves_enabled();
+            let old_password = if preview || old_username.is_empty() {
                 None
             } else {
                 match read_password(&old_username) {
@@ -3061,11 +3155,15 @@ mod win {
                 form_feedback(h, "请填写密码；当前账号没有保存的凭据。", C_PASS);
                 return;
             }
-            let previous_autostart = match snapshot_autostart() {
-                Ok(value) => value,
-                Err(e) => {
-                    report_preflight_failure(h, app, &e);
-                    return;
+            let previous_autostart = if preview {
+                None
+            } else {
+                match snapshot_autostart() {
+                    Ok(value) => Some(value),
+                    Err(e) => {
+                        report_preflight_failure(h, app, &e);
+                        return;
+                    }
                 }
             };
             let settings = Settings {
@@ -3081,6 +3179,9 @@ mod win {
             }
             let result = settings_transaction(
                 || {
+                    if preview {
+                        return Ok(());
+                    }
                     if !password.0.is_empty() {
                         write_password(username.trim(), &password.0)?;
                     }
@@ -3096,6 +3197,9 @@ mod win {
                         .map_err(|_| "控制器未确认设置，设置未保存".to_string())?
                 },
                 || {
+                    let Some(previous_autostart) = &previous_autostart else {
+                        return Ok(());
+                    };
                     let credential_result = if password.0.is_empty() {
                         Ok(())
                     } else if let Some(old) = &old_password {
@@ -3103,7 +3207,7 @@ mod win {
                     } else {
                         delete_password()
                     };
-                    let startup_result = restore_autostart(&previous_autostart);
+                    let startup_result = restore_autostart(previous_autostart);
                     match (credential_result, startup_result) {
                         (Ok(()), Ok(())) => Ok(()),
                         (Err(a), Ok(())) | (Ok(()), Err(a)) => Err(a),
@@ -3112,15 +3216,24 @@ mod win {
                 },
             );
             match result {
-                Ok(()) => {
+                Ok(request_elevation) => {
                     SetWindowTextW(GetDlgItem(h, C_PASS as i32), wide("").as_ptr());
                     form_feedback(h, "", 0);
                     *app.settings.borrow_mut() = settings;
-                    SetWindowTextW(
-                        GetDlgItem(h, C_OVERVIEW_HINT as i32),
-                        wide("设置已保存。连接状态以最新检查结果为准。").as_ptr(),
-                    );
+                    let notice = if request_elevation {
+                        match begin_route_elevation(h, app) {
+                            Ok(()) => {
+                                "设置已保存。请在 Windows 授权窗口中允许应用无线优先、有线兜底。"
+                                    .into()
+                            }
+                            Err(reason) => unapplied_route_message(reason),
+                        }
+                    } else {
+                        "设置已保存。连接状态以最新检查结果为准。".into()
+                    };
+                    show_save_notice(h, &notice);
                     show_page(h, PAGE_OVERVIEW);
+                    reveal_control(h, C_OVERVIEW_HINT);
                 }
                 Err(e) => report_settings_failure(h, app, &e),
             }
@@ -3563,6 +3676,20 @@ mod win {
                 }
             }
         }
+        scroll_rect_into_view(h, control, client, margin);
+    }
+    unsafe fn reveal_control(h: Handle, id: usize) {
+        let mut control: Rect = zeroed();
+        let mut client: Rect = zeroed();
+        if GetWindowRect(GetDlgItem(h, id as i32), &mut control) == 0
+            || GetClientRect(h, &mut client) == 0
+        {
+            return;
+        }
+        MapWindowPoints(0, h, (&mut control as *mut Rect).cast(), 2);
+        scroll_rect_into_view(h, control, client, scale_for_dpi(8, UI_DPI));
+    }
+    unsafe fn scroll_rect_into_view(h: Handle, control: Rect, client: Rect, margin: i32) {
         if control.top < margin {
             scroll_to(h, SCROLL_OFFSET + control.top - margin);
         } else if control.bottom > client.bottom - margin {
@@ -3679,7 +3806,7 @@ mod win {
                 theme::HERO,
                 theme::HERO,
             );
-            let y = OVERVIEW_NETWORK_TOP + HERO_EXTRA - shift;
+            let y = OVERVIEW_NETWORK_TOP + HERO_EXTRA + OVERVIEW_NOTICE_SPACE - shift;
             let network_height = 76 + NETWORK_TEXT_HEIGHT + NETWORK_DETAIL_HEIGHT;
             rounded(
                 dc,
@@ -4278,7 +4405,7 @@ mod win {
                 SetWindowTextW(GetDlgItem(h, C_PASS as i32), wide("").as_ptr());
                 if app().is_some_and(|state| state.tray_available.get()) {
                     ShowWindow(h, 0);
-                } else {
+                } else if !app().is_some_and(|state| state.route_elevation.borrow().is_some()) {
                     DestroyWindow(h);
                 }
                 0
@@ -4297,6 +4424,9 @@ mod win {
             }
             WM_TIMER => {
                 if w == 1 {
+                    if app().is_some_and(|app| poll_route_elevation(h, app)) {
+                        return 0;
+                    }
                     refresh_status();
                     refresh_update_card(h);
                     if ACTIVE_PAGE == PAGE_DIAGNOSTICS && IsWindowVisible(h) != 0 {
@@ -4403,6 +4533,9 @@ mod win {
                         let Some(app) = app() else {
                             return 0;
                         };
+                        if app.route_elevation.borrow().is_some() {
+                            return 0;
+                        }
                         if let Err(e) = invalidate_inflight(app) {
                             report_settings_failure(h, app, &e);
                             return 0;
@@ -4473,7 +4606,12 @@ mod win {
                         );
                     }
                     M_QUIT => {
-                        DestroyWindow(h);
+                        if app().is_none_or(|state| {
+                            state.route_elevation.borrow().is_none()
+                                || (state.update.status)() == UpdateState::Installing
+                        }) {
+                            DestroyWindow(h);
+                        }
                     }
                     _ => {}
                 }
@@ -4492,6 +4630,7 @@ mod win {
         update: UiUpdates,
         analytics: UiAnalytics,
         diagnostics: UiDiagnostics,
+        request_route_elevation: fn(Handle) -> RouteElevationResult,
     ) -> Result<(), String> {
         unsafe {
             SetProcessDPIAware();
@@ -5157,6 +5296,8 @@ mod win {
                 history_open: Cell::new(false),
                 generation,
                 gate,
+                request_route_elevation,
+                route_elevation: RefCell::new(None),
             });
             APP = &*state;
             SetWindowTextW(

@@ -107,7 +107,7 @@ v0.5.1 及更早版本需先手动升级一次。请下载适合当前使用方�
 
 同时保存 WHUT-ISP 和以太网后，程序默认优先使用门户确认可用的 WHUT-ISP。无线失效且以太网确认可用时切换到以太网，无线恢复后切回。这个策略只调整两个已保存连接的 IPv4 默认路由，判断依据是校园认证和运营商拨号状态。
 
-Windows 要求管理员权限才能修改路由。如果当前程序正在托盘运行，先退出，再右键程序选择 **以管理员身份运行**。普通启动或登录后自启动仍会守护两张网卡的认证，界面会提示出口切换所需的权限。参阅 [Microsoft 的 IPv4 路由 API 说明](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setipforwardentry2)。
+Windows 要求管理员权限才能修改路由。从 v0.7.4 起，普通权限下保存 WHUT-ISP 与以太网的双网卡配置后，程序会请求 Windows 管理员授权。使用同一个 Windows 账号同意授权后，程序会以管理员身份重新打开，再根据两条线路的状态应用 IPv4 出口优先级。取消授权时，配置已保存，认证守护继续运行。 [Microsoft 的 IPv4 路由 API 说明](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-setipforwardentry2)
 
 ### 校园 Wi-Fi 随机硬件地址
 

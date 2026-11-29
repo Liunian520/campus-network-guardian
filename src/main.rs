@@ -4,6 +4,8 @@ mod analytics;
 mod connectivity_diagnostics;
 mod diagnostics;
 mod recovery;
+mod restart;
+mod route_elevation;
 mod update;
 mod windows_ui;
 mod winhttp;
@@ -53,6 +55,12 @@ impl SavedConfig {
             .is_none_or(|secondary| self.identity.adapter_id != secondary.adapter_id)
     }
 
+    fn needs_route_elevation(&self, can_adjust_routes: bool) -> bool {
+        !can_adjust_routes
+            && self.identities().any(is_whut_isp)
+            && self.identities().any(|identity| identity.ssid.is_none())
+    }
+
     fn from_settings(
         settings: Settings,
         previous: Option<&Self>,
@@ -81,6 +89,10 @@ impl SavedConfig {
         }
         Ok(candidate)
     }
+}
+
+fn is_whut_isp(identity: &network::NetworkIdentity) -> bool {
+    identity.ssid.as_deref() == Some(b"WHUT-ISP")
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -332,6 +344,28 @@ mod startup_tests {
             assert_eq!(preferred_campus_route(unavailable, None), None);
         }
         assert_eq!(preferred_campus_route(online, None), Some(RouteRole::Isp));
+    }
+
+    #[test]
+    fn save_requests_admin_only_for_a_whut_isp_and_ethernet_pair() {
+        let mut config = fake_config();
+        assert!(!config.needs_route_elevation(false));
+
+        let wifi = network::NetworkIdentity {
+            adapter_id: "wireless".into(),
+            ssid: Some(b"WHUT-ISP".to_vec()),
+            ..config.identity.clone()
+        };
+        config.secondary_identity = Some(wifi.clone());
+        assert!(config.needs_route_elevation(false));
+        assert!(!config.needs_route_elevation(true));
+
+        let mut wired = wifi;
+        wired.ssid = None;
+        config.secondary_identity = Some(wired);
+        assert!(!config.needs_route_elevation(false));
+        config.secondary_identity.as_mut().unwrap().ssid = Some(b"WHUT-DORM".to_vec());
+        assert!(!config.needs_route_elevation(false));
     }
 
     #[test]
@@ -872,9 +906,7 @@ fn apply_campus_route_preference(
     now: Instant,
     can_adjust_routes: bool,
 ) -> Option<&'static str> {
-    let isp = networks
-        .iter()
-        .find(|n| n.identity.ssid.as_deref() == Some(b"WHUT-ISP"));
+    let isp = networks.iter().find(|n| is_whut_isp(&n.identity));
     let ethernet = networks.iter().find(|n| n.identity.ssid.is_none());
     let targets = match (isp, ethernet) {
         (Some(isp), Some(ethernet)) => Some((isp, ethernet)),
@@ -991,6 +1023,7 @@ fn worker(
                 let result = candidate.and_then(|candidate| {
                     save_config(&candidate)
                         .map_err(|_| "无法保存配置，已尝试恢复原凭据和自启动设置")?;
+                    let needs_elevation = candidate.needs_route_elevation(can_adjust_routes);
                     let now = Instant::now();
                     let mut previous = std::mem::take(&mut networks);
                     networks = candidate
@@ -1012,7 +1045,7 @@ fn worker(
                     applied_generation = generation.load(Ordering::SeqCst);
                     configure_diagnostics(&diagnostics, &networks);
                     display_networks(&status, &networks, None);
-                    Ok(())
+                    Ok(needs_elevation)
                 });
                 if let Err(message) = result {
                     for network in &mut networks {
@@ -1117,6 +1150,9 @@ fn configure_diagnostics(diagnostics: &ConnectionDiagnostics, networks: &[Guarde
 }
 
 fn main() {
+    if route_elevation::prepare_start().is_err() {
+        return;
+    }
     if !matches!(windows_ui::single_instance(), Ok(true)) {
         if std::env::args().any(|arg| arg == "--show") {
             windows_ui::show_existing_panel();
@@ -1216,6 +1252,7 @@ fn main() {
             recovery: Box::new(move || diagnostics_recovery.recovery()),
             check_external: Box::new(move || diagnostics.check_external()),
         },
+        route_elevation::request,
     );
     // Restore temporary routing as the UI exits, even when a portal GET is
     // still waiting on the worker. Taking the state prevents any later writes.

@@ -9,8 +9,8 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
-            HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_ALREADY_EXISTS,
+            ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::{
@@ -76,10 +76,10 @@ fn ready_name(stage_name: &OsStr) -> io::Result<String> {
     Ok(format!("CampusNetworkGuardian.UpdateReady.{guid}"))
 }
 
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub(crate) HANDLE);
 
 impl Handle {
-    fn new(raw: HANDLE) -> io::Result<Self> {
+    pub(crate) fn new(raw: HANDLE) -> io::Result<Self> {
         if raw.is_null() {
             Err(io::Error::last_os_error())
         } else {
@@ -103,7 +103,7 @@ impl Drop for LocalAllocation {
     }
 }
 
-fn check(result: i32) -> io::Result<()> {
+pub(crate) fn check(result: i32) -> io::Result<()> {
     if result == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -199,19 +199,25 @@ fn shell_token() -> io::Result<(Handle, TokenUserData)> {
     Ok((Handle::new(primary)?, user))
 }
 
-fn ready_event(name: &str, sid: PSID) -> io::Result<Handle> {
+pub(crate) fn process_has_current_user(process: HANDLE) -> io::Result<bool> {
+    let other = open_token(process, TOKEN_QUERY)?;
+    let current = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let other = TokenUserData::read(&other)?;
+    let current = TokenUserData::read(&current)?;
+    Ok(unsafe { EqualSid(other.sid(), current.sid()) } != 0)
+}
+
+fn sid_text(sid: PSID) -> io::Result<String> {
     let mut sid_buffer = null_mut();
     check(unsafe { ConvertSidToStringSidW(sid, &mut sid_buffer) })?;
-    let allocation = LocalAllocation(sid_buffer.cast());
+    let _allocation = LocalAllocation(sid_buffer.cast());
     // ConvertSidToStringSidW returns a null-terminated Windows string.
     let length = unsafe { (0..).take_while(|n| *sid_buffer.add(*n) != 0).count() };
-    let sid_text =
-        unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(sid_buffer, length)) };
-    drop(allocation);
-    // Allow the same medium-integrity user to signal readiness, but give
-    // full access only to administrators and SYSTEM.
-    let descriptor = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x2;;;{sid_text})S:(ML;;NW;;;ME)");
-    let descriptor = wide(OsStr::new(&descriptor));
+    Ok(unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(sid_buffer, length)) })
+}
+
+fn event_with_descriptor(name: &str, descriptor: &str) -> io::Result<Handle> {
+    let descriptor = wide(OsStr::new(descriptor));
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
@@ -227,7 +233,10 @@ fn ready_event(name: &str, sid: PSID) -> io::Result<Handle> {
     })?;
     let _allocation = LocalAllocation(attributes.lpSecurityDescriptor);
     let name = wide(OsStr::new(&format!("Local\\{name}")));
-    let raw = unsafe { CreateEventW(&attributes, 1, 0, name.as_ptr()) };
+    let raw = unsafe {
+        SetLastError(0);
+        CreateEventW(&attributes, 1, 0, name.as_ptr())
+    };
     let error = unsafe { GetLastError() };
     let event = Handle::new(raw)?;
     if error == ERROR_ALREADY_EXISTS {
@@ -236,7 +245,22 @@ fn ready_event(name: &str, sid: PSID) -> io::Result<Handle> {
     Ok(event)
 }
 
-fn wide(value: &OsStr) -> Vec<u16> {
+fn ready_event(name: &str, sid: PSID) -> io::Result<Handle> {
+    // Allow the same medium-integrity user to signal readiness, but give
+    // full access only to administrators and SYSTEM.
+    let sid = sid_text(sid)?;
+    let descriptor = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x2;;;{sid})S:(ML;;NW;;;ME)");
+    event_with_descriptor(name, &descriptor)
+}
+
+pub(crate) fn current_user_event(name: &str) -> io::Result<Handle> {
+    let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let user = TokenUserData::read(&token)?;
+    let sid = sid_text(user.sid())?;
+    event_with_descriptor(name, &format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+}
+
+pub(crate) fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
 }
 
