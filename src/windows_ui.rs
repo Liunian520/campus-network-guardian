@@ -3365,18 +3365,20 @@ mod win {
     unsafe fn refresh_cf(h: Handle) {
         let enabled = crate::cf::enabled();
         let mode = crate::cf::mode();
-        let stats = if enabled {
-            format!(
-                "已接入 {} 次    ·    最近建连 {}",
-                crate::cf::count(),
-                crate::cf::latency()
-            )
-        } else {
-            "开启后自动比较新连接的可用线路".to_owned()
-        };
+        let [stats, choice, detail] = crate::cf::report();
         for (id, label) in [
             (C_CF_STATE, mode.as_str()),
             (C_CF_STATS, stats.as_str()),
+            (
+                C_CF_SCOPE,
+                if enabled {
+                    "最近线路"
+                } else {
+                    "适用范围"
+                },
+            ),
+            (C_CF_HELP, choice.as_str()),
+            (C_CF_NOTE, detail.as_str()),
             (
                 M_CF,
                 if enabled {
@@ -4730,7 +4732,7 @@ mod win {
                     M_CF if notification == 0 => {
                         if crate::cf::enabled() || MessageBoxW(
                             h,
-                            wide("本次运行将启用临时代理脚本并暂停代理自动检测。使用本机 DNS 查询 HTTPS 域名，命中 Cloudflare 时优先直连，可能绕过原代理的分流和屏蔽规则。\n\n如有本机 HTTP 代理，直连建连失败时回退至该代理，其他网站沿用原代理和例外设置。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
+                            wide("本次运行将启用临时代理脚本并暂停代理自动检测。遇到 FakeIP 时，会将待识别的域名交给 Cloudflare 加密 DNS 查询，不发送网页路径或内容。\n\n命中 Cloudflare 后优先连接真实地址，可能绕过原代理分流。系统 TUN 仍可能接管连接。\n\n如有本机 HTTP 代理，直连建连失败时回退至该代理，其他网站沿用原代理和例外设置。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
                             wide("Cloudflare 动态优选").as_ptr(),
                             0x124,
                         ) == 6 {
@@ -5013,7 +5015,7 @@ mod win {
                 (C_CF_SUBTITLE,"根据建连速度和近期稳定性，为新连接选择线路",192,60,544,24),
                 (C_CF_LABEL,"本次运行",216,116,496,20),
                 (C_CF_STATE,"已关闭",216,142,496,36),
-                (C_CF_STATS,"",216,192,496,32),
+                (C_CF_STATS,"",216,185,496,48),
                 (C_CF_SCOPE,"适用范围",216,340,496,24),
                 (C_CF_HELP,"使用系统代理的应用访问 Cloudflare 时，优先直连最多 4 个地址。建连失败时回退到原本机代理。",216,378,496,60),
                 (C_CF_NOTE,"支持本机 HTTP 代理共存，其他网站沿用原代理规则。\r\n关闭优选或退出程序后恢复代理设置。",216,444,496,60),

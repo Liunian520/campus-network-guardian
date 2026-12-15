@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -10,8 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod dns;
 mod system;
-pub use system::{count, enabled, latency, mode, poll, restore, toggle};
+pub use system::{count, enabled, mode, poll, report, restore, toggle};
 
 // https://www.cloudflare.com/ips-v4 and /ips-v6. Keep PAC and tunnel checks in sync.
 const RANGES: &str = "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22
@@ -151,11 +152,21 @@ fn pac(port: u16, upstream: Option<&Upstream>) -> String {
  if (!/^(https|wss):\/\//i.test(url) || isPlainHostName(host) || /^[0-9.]+$/.test(host) || /\.local$/i.test(host)) return standard;
  var authority=url.split('/')[2];
  if (authority.indexOf(':')>=0 && !/:443$/.test(authority)) return standard;
+ if (host=="cloudflare-dns.com" || /\.(localhost|lan|internal|home|corp|localdomain|intranet|private|test|invalid|example|arpa|onion)$/i.test(host)) return standard;
  var ip=dnsResolve(host);
- if (ip && ({checks})) return "PROXY 127.0.0.1:{port}; {default}";
+ if (ip && (isInNet(ip,'198.18.0.0','255.254.0.0') || {checks})) return "PROXY 127.0.0.1:{port}; {default}";
  return standard;
 }}"#
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Choice {
+    ip: IpAddr,
+    candidates: usize,
+    tcp_ms: u64,
+    first_ms: u64,
+    observed: Instant,
 }
 
 #[derive(Default)]
@@ -163,12 +174,20 @@ struct Service {
     url: String,
     upstream: Option<Upstream>,
     fallback: AtomicUsize,
+    dns: dns::Cache,
+    fake: AtomicUsize,
+    misses: AtomicUsize,
+    unresolved: AtomicUsize,
+    hits: AtomicUsize,
+    failed: AtomicUsize,
+    responses: Mutex<HashMap<IpAddr, (Instant, u64)>>,
+    last_choice: Mutex<Option<Choice>>,
     wake: std::sync::OnceLock<SocketAddr>,
     stop: AtomicBool,
     active: AtomicUsize,
     pending: AtomicUsize,
     tunnels: AtomicUsize,
-    last_ms: AtomicUsize,
+
     history: Mutex<HashMap<IpAddr, (Instant, u64)>>,
 }
 
@@ -186,9 +205,46 @@ impl Service {
         prev.saturating_sub(value).min(35) / 2
     }
 
-    fn race(self: &Arc<Self>, addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    fn response(&self, ip: IpAddr, elapsed: Option<Duration>) {
+        let mut map = self.responses.lock().unwrap();
+        if map.len() >= 512 {
+            map.clear();
+        }
+        let sample = elapsed.map_or(2000, |d| d.as_millis().min(2000) as u64);
+        let prev = map
+            .get(&ip)
+            .filter(|(t, _)| t.elapsed() < Duration::from_secs(90))
+            .map_or(sample, |x| x.1);
+        map.insert(ip, (Instant::now(), (prev + sample) / 2));
+    }
+
+    fn delays(&self, addresses: &[SocketAddr]) -> HashMap<IpAddr, u64> {
+        let mut map = self.responses.lock().unwrap();
+        map.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(90));
+        let best = addresses
+            .iter()
+            .filter_map(|a| map.get(&a.ip()).map(|v| v.1))
+            .min()
+            .unwrap_or(0);
+        addresses
+            .iter()
+            .filter_map(|a| {
+                let ip = a.ip();
+                let measured = map.get(&ip)?.1;
+                let penalty = if measured >= 1500 {
+                    35
+                } else {
+                    (measured.saturating_sub(best) / 4).min(35)
+                };
+                Some((ip, penalty))
+            })
+            .collect()
+    }
+
+    fn race(self: &Arc<Self>, addresses: Vec<SocketAddr>) -> io::Result<(TcpStream, u64)> {
         let (tx, rx) = mpsc::channel();
         let competing = addresses.len() > 1;
+        let delays = self.delays(&addresses);
         for addr in addresses {
             if self
                 .pending
@@ -199,6 +255,7 @@ impl Service {
             {
                 break;
             }
+            let extra = delays.get(&addr.ip()).copied().unwrap_or_default();
             let tx = tx.clone();
             let svc = self.clone();
             if thread::Builder::new()
@@ -206,10 +263,11 @@ impl Service {
                     let start = Instant::now();
                     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3));
                     let elapsed = start.elapsed();
-                    let penalty = svc.sample(
-                        addr.ip(),
-                        stream.is_ok().then_some(elapsed.as_millis() as u64),
-                    );
+                    let penalty = extra
+                        + svc.sample(
+                            addr.ip(),
+                            stream.is_ok().then_some(elapsed.as_millis() as u64),
+                        );
                     if let Ok(s) = stream {
                         if competing && penalty > 0 {
                             thread::sleep(Duration::from_millis(penalty));
@@ -226,9 +284,7 @@ impl Service {
         }
         drop(tx);
         let (stream, elapsed) = rx.recv().map_err(|_| io::ErrorKind::NotConnected)?;
-        self.last_ms
-            .store(elapsed.as_millis() as usize, Ordering::Relaxed);
-        Ok(stream)
+        Ok((stream, elapsed.as_millis() as u64))
     }
 
     fn serve(self: &Arc<Self>, mut client: TcpStream, path: &str, script: &str) -> io::Result<()> {
@@ -245,23 +301,61 @@ impl Service {
         let Some(host) = target(line) else {
             return client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         };
+        let host = host.to_ascii_lowercase();
         let mut addresses = Vec::new();
-        for addr in (host, 443).to_socket_addrs().into_iter().flatten() {
-            if cloudflare(addr.ip()) && !addresses.contains(&addr) {
+        let mut synthetic = None;
+        let mut resolution_failed = false;
+        for addr in (host.as_str(), 443).to_socket_addrs().into_iter().flatten() {
+            if dns::fake(addr.ip()) {
+                synthetic = Some(addr);
+            }
+            if cloudflare(addr.ip()) && addresses.len() < 4 && !addresses.contains(&addr) {
                 addresses.push(addr);
             }
-            if addresses.len() == 4 {
-                break;
+        }
+        if synthetic.is_some() {
+            self.fake.fetch_add(1, Ordering::Relaxed);
+            if addresses.is_empty() {
+                match self.dns.resolve(&host) {
+                    Some(ips) => {
+                        if ips.is_empty() {
+                            self.misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                        addresses = ips;
+                    }
+                    None => {
+                        resolution_failed = true;
+                        self.unresolved.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
-        let (mut remote, direct) = match self.race(addresses) {
-            Ok(stream) => (stream, true),
-            Err(error) => {
-                let Some(upstream) = &self.upstream else {
-                    return Err(error);
-                };
-                (upstream.connect(host)?, false)
-            }
+        let candidates = addresses.len();
+        let selected = if candidates > 0 {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.race(addresses).ok()
+        } else {
+            None
+        };
+        let direct = selected.is_some();
+        let (mut remote, tcp) = if let Some(socket) = selected {
+            socket
+        } else {
+            // A non-CF FakeIP is not a failed race. Preserve the domain for the
+            // original proxy, or reconnect to the OS-resolved TUN address.
+            let original = if let Some(proxy) = &self.upstream {
+                proxy.connect(&host)
+            } else if let Some(addr) = synthetic {
+                TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+            } else {
+                Err(io::ErrorKind::NotConnected.into())
+            };
+            (
+                original.inspect_err(|_| {
+                    self.failed.fetch_add(1, Ordering::Relaxed);
+                })?,
+                0,
+            )
         };
         if self.stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -271,13 +365,48 @@ impl Service {
         client.set_nodelay(true)?;
         remote.set_nodelay(true)?;
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        if direct {
-            self.tunnels.fetch_add(1, Ordering::Relaxed);
-        } else {
+        if !direct && (candidates > 0 || resolution_failed) {
             self.fallback.fetch_add(1, Ordering::Relaxed);
         }
-        remote.write_all(&buffered)?;
-        relay(client, remote)
+        if !direct {
+            remote.write_all(&buffered)?;
+            return relay(client, remote);
+        }
+        // The virtual adapter may acknowledge TCP locally. Time only the first
+        // round trip, forwarding the encrypted bytes unchanged and exactly once.
+        let ip = remote.peer_addr()?.ip();
+
+        let mut first = [0u8; 8192];
+        client.set_read_timeout(Some(Duration::from_secs(15)))?;
+        let payload = if buffered.is_empty() {
+            let n = client.read(&mut first)?;
+            if n == 0 {
+                return Ok(());
+            }
+            &first[..n]
+        } else {
+            &buffered
+        };
+        client.set_read_timeout(None)?;
+        let started = Instant::now();
+        remote.write_all(payload)?;
+        remote.set_read_timeout(Some(Duration::from_secs(15)))?;
+        relay_observed(client, remote, |received| {
+            let elapsed = started.elapsed();
+            self.response(ip, received.then_some(elapsed));
+            if received {
+                *self.last_choice.lock().unwrap() = Some(Choice {
+                    ip,
+                    candidates,
+                    tcp_ms: tcp,
+                    first_ms: elapsed.as_millis() as u64,
+                    observed: Instant::now(),
+                });
+                self.tunnels.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        })
     }
 
     fn close(&self) {
@@ -338,7 +467,14 @@ fn target(line: &str) -> Option<&str> {
     .then_some(host)
 }
 
-fn relay(mut client: TcpStream, mut remote: TcpStream) -> io::Result<()> {
+fn relay(client: TcpStream, remote: TcpStream) -> io::Result<()> {
+    relay_observed(client, remote, |_| {})
+}
+fn relay_observed(
+    mut client: TcpStream,
+    mut remote: TcpStream,
+    observe: impl FnOnce(bool),
+) -> io::Result<()> {
     let mut input = client.try_clone()?;
     let mut output = remote.try_clone()?;
     let upload = thread::Builder::new().spawn(move || {
@@ -346,7 +482,17 @@ fn relay(mut client: TcpStream, mut remote: TcpStream) -> io::Result<()> {
         let _ = output.shutdown(Shutdown::Write);
         result
     })?;
-    let result = io::copy(&mut remote, &mut client);
+    let mut buf = [0u8; 8192];
+    let first = remote.read(&mut buf);
+    observe(matches!(first,Ok(n) if n>0));
+    let result = first.and_then(|n| {
+        if n == 0 {
+            return Ok(0);
+        }
+        remote.set_read_timeout(None)?;
+        client.write_all(&buf[..n])?;
+        io::copy(&mut remote, &mut client)
+    });
     let _ = client.shutdown(Shutdown::Both);
     let _ = remote.shutdown(Shutdown::Both);
     upload.join().map_err(|_| io::Error::other("relay"))??;
@@ -393,6 +539,17 @@ mod tests {
         }
     }
     #[test]
+    fn response_delay_favors_faster_peer() {
+        let s = Service::default();
+        let a: SocketAddr = "104.16.1.1:443".parse().unwrap();
+        let b: SocketAddr = "104.16.1.2:443".parse().unwrap();
+        s.response(a.ip(), Some(Duration::from_millis(300)));
+        s.response(b.ip(), Some(Duration::from_millis(80)));
+        let delays = s.delays(&[a, b]);
+        assert_eq!(delays[&b.ip()], 0);
+        assert_eq!(delays[&a.ip()], 35);
+    }
+    #[test]
     fn failure_penalty_decays() {
         let svc = Service::default();
         let ip = "104.16.1.1".parse().unwrap();
@@ -432,7 +589,7 @@ mod tests {
     fn race_and_relay() {
         let svc = Arc::new(Service::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let outgoing = svc.race(vec![listener.local_addr().unwrap()]).unwrap();
+        let (outgoing, _) = svc.race(vec![listener.local_addr().unwrap()]).unwrap();
         let peer = listener.accept().unwrap().0;
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let input = listener.accept().unwrap().0;
@@ -486,6 +643,8 @@ mod tests {
                     ),
                 ),
                 ("http://example.com/", proxy.clone()),
+                ("https://cloudflare-dns.com/", proxy.clone()),
+                ("https://private.lan/", proxy.clone()),
                 ("https://example.com:8443/", proxy.clone()),
                 ("https://192.168.0.1/", None),
                 ("https://printer/", None),
@@ -527,6 +686,11 @@ mod tests {
         let (svc, addr) = start();
         fetch_https(addr);
         svc.close();
+        eprintln!(
+            "FakeIP {} selected {:?}",
+            svc.fake.load(Ordering::Relaxed),
+            svc.last_choice.lock().unwrap()
+        );
         assert_eq!(svc.tunnels.load(Ordering::Relaxed), 1);
     }
 
@@ -540,12 +704,17 @@ mod tests {
             upstream: Some(proxy),
             ..Service::default()
         });
+        // Isolate the failed-dial path from availability of the public DNS service.
+        svc.dns.cached("www.cloudflare.com", |_| {
+            Some((vec!["104.16.123.96:443".parse().unwrap()], 60))
+        });
         // Exhaust direct dial slots deterministically, without changing Windows settings.
         svc.pending.store(128, Ordering::Relaxed);
         svc.listen(listener, "/test.pac".into()).unwrap();
         fetch_https(addr);
         svc.close();
         assert_eq!(svc.tunnels.load(Ordering::Relaxed), 0);
+        assert_eq!(svc.hits.load(Ordering::Relaxed), 1);
         assert_eq!(svc.fallback.load(Ordering::Relaxed), 1);
     }
 
@@ -559,7 +728,7 @@ mod tests {
                 "-sS",
                 "-o",
                 "NUL",
-                "https://www.cloudflare.com/",
+                "https://www.cloudflare.com/cdn-cgi/trace",
             ])
             .status()
             .unwrap();

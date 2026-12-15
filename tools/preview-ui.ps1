@@ -67,11 +67,15 @@ $previewText = @'
 #![windows_subsystem = "windows"]
 #![allow(dead_code, unused_imports)]
 mod cf {
-    pub fn enabled()->bool { false }
-    pub fn mode()->String { "已关闭".into() }
+    pub fn enabled()->bool { std::env::var_os("CAMPUS_UI_PREVIEW_CF").is_some() }
+    pub fn mode()->String { if enabled() {"FakeIP · 近期已优选"} else {"已关闭"}.into() }
     pub fn poll()->Result<(),String> { Ok(()) }
     pub fn count()->usize { 0 }
-    pub fn latency()->String { String::new() }
+    pub fn report()->[String;3] {
+        if enabled(){return ["命中 2/4（50%）  ·  收到响应 2 次  ·  回退 0 次".into(),
+        "最近选择 104.16.123.96（2 个候选） · 3 秒前\r\nTCP 建连 8 ms    首段响应 682 ms".into(),
+        "FakeIP 4 次  ·  解析未确认 0 次  ·  连接失败 0 次\r\n命中率只统计交给守护判断的连接。".into()]}
+        ["开启后统计 Cloudflare 命中和实际响应".into(),"支持 FakeIP 和本机 HTTP 代理。只对识别出的 Cloudflare 地址进行优选。".into(),"可查看候选地址、TCP 建连和首段响应耗时。已有连接保持原线路。".into()] }
     pub fn toggle()->Result<(),String> { Ok(()) }
 }
 #[path = "__UI_SOURCE__"] mod windows_ui;
