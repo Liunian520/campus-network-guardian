@@ -1,0 +1,419 @@
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, BufReader, Write},
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+mod system;
+pub use system::{count, enabled, latency, restore, toggle};
+
+// https://www.cloudflare.com/ips-v4 and /ips-v6. Keep PAC and tunnel checks in sync.
+const RANGES: &str = "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22
+141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22
+198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13
+131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32
+2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32";
+
+fn ranges() -> impl Iterator<Item = (IpAddr, u32)> {
+    RANGES.split_whitespace().map(|s| {
+        let (ip, n) = s.split_once('/').unwrap();
+        (ip.parse().unwrap(), n.parse().unwrap())
+    })
+}
+
+fn cloudflare(ip: IpAddr) -> bool {
+    ranges().any(|(base, n)| match (ip, base) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => (u32::from(x) ^ u32::from(y)).leading_zeros() >= n,
+        (IpAddr::V6(x), IpAddr::V6(y)) => (u128::from(x) ^ u128::from(y)).leading_zeros() >= n,
+        _ => false,
+    })
+}
+
+fn pac(port: u16) -> String {
+    let checks = ranges()
+        .filter_map(|(ip, n)| match ip {
+            IpAddr::V4(ip) => Some(format!(
+                "isInNet(ip,'{ip}','{}')",
+                std::net::Ipv4Addr::from(u32::MAX << (32 - n))
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" || ");
+    format!(
+        r#"function FindProxyForURL(url, host) {{
+ if (!/^(https|wss):\/\/[^\/]+(:443)?(\/|$)/i.test(url) || /:\d+$/.test(host) || isPlainHostName(host) || /^[0-9.]+$/.test(host) || /\.local$/i.test(host)) return "DIRECT";
+ var authority=url.split('/')[2];
+ if (authority.indexOf(':')>=0 && !/:443$/.test(authority)) return "DIRECT";
+ var ip=dnsResolve(host);
+ if (ip && ({checks})) return "PROXY 127.0.0.1:{port}; DIRECT";
+ return "DIRECT";
+}}"#
+    )
+}
+
+#[derive(Default)]
+struct Service {
+    wake: std::sync::OnceLock<SocketAddr>,
+    stop: AtomicBool,
+    active: AtomicUsize,
+    pending: AtomicUsize,
+    tunnels: AtomicUsize,
+    last_ms: AtomicUsize,
+    history: Mutex<HashMap<IpAddr, (Instant, u64)>>,
+}
+
+impl Service {
+    // Only penalize recent failures and jitter. A cold address gets an equal chance.
+    fn sample(&self, ip: IpAddr, ms: Option<u64>) -> u64 {
+        let mut history = self.history.lock().unwrap();
+        history.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(90));
+        if history.len() >= 512 {
+            history.clear();
+        }
+        let value = ms.unwrap_or(500);
+        let prev = history.get(&ip).map_or(value, |x| x.1);
+        history.insert(ip, (Instant::now(), (prev * 3 + value) / 4));
+        prev.saturating_sub(value).min(35) / 2
+    }
+
+    fn race(self: &Arc<Self>, addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
+        let (tx, rx) = mpsc::channel();
+        let competing = addresses.len() > 1;
+        for addr in addresses {
+            if self
+                .pending
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < 128).then_some(n + 1)
+                })
+                .is_err()
+            {
+                break;
+            }
+            let tx = tx.clone();
+            let svc = self.clone();
+            if thread::Builder::new()
+                .spawn(move || {
+                    let start = Instant::now();
+                    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3));
+                    let elapsed = start.elapsed();
+                    let penalty = svc.sample(
+                        addr.ip(),
+                        stream.is_ok().then_some(elapsed.as_millis() as u64),
+                    );
+                    if let Ok(s) = stream {
+                        if competing && penalty > 0 {
+                            thread::sleep(Duration::from_millis(penalty));
+                        }
+                        let _ = tx.send((s, elapsed));
+                    }
+                    svc.pending.fetch_sub(1, Ordering::Relaxed);
+                })
+                .is_err()
+            {
+                self.pending.fetch_sub(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        drop(tx);
+        let (stream, elapsed) = rx.recv().map_err(|_| io::ErrorKind::NotConnected)?;
+        self.last_ms
+            .store(elapsed.as_millis() as usize, Ordering::Relaxed);
+        Ok(stream)
+    }
+
+    fn serve(self: &Arc<Self>, mut client: TcpStream, path: &str, script: &str) -> io::Result<()> {
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        client.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut reader = BufReader::new(&mut client);
+        let mut header = Vec::new();
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let mut used = 0;
+            for b in chunk {
+                header.push(*b);
+                used += 1;
+                if header.len() > 16384 {
+                    return Ok(());
+                }
+                if header.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            reader.consume(used);
+            if header.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let buffered = reader.buffer().to_vec();
+        let request = String::from_utf8_lossy(&header);
+        let line = request.lines().next().unwrap_or_default();
+        if line.starts_with(&format!("GET {path} HTTP/1.")) {
+            return write!(client,"HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{script}",script.len());
+        }
+        let Some(host) = target(line) else {
+            return client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        };
+        let mut addresses = Vec::new();
+        for addr in (host, 443).to_socket_addrs()? {
+            if cloudflare(addr.ip()) && !addresses.contains(&addr) {
+                addresses.push(addr);
+            }
+            if addresses.len() == 4 {
+                break;
+            }
+        }
+        let mut remote = self.race(addresses)?;
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        client.set_read_timeout(None)?;
+        client.set_write_timeout(None)?;
+        client.set_nodelay(true)?;
+        remote.set_nodelay(true)?;
+        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+        self.tunnels.fetch_add(1, Ordering::Relaxed);
+        remote.write_all(&buffered)?;
+        relay(client, remote)
+    }
+
+    fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(addr) = self.wake.get() {
+            let _ = TcpStream::connect_timeout(addr, Duration::from_millis(100));
+        }
+    }
+
+    fn listen(self: &Arc<Self>, listener: TcpListener, path: String) -> io::Result<()> {
+        let _ = self.wake.set(listener.local_addr()?);
+        let script = Arc::new(pac(listener.local_addr()?.port()));
+        let path = Arc::new(path);
+        let svc = self.clone();
+        thread::Builder::new().spawn(move || {
+            while !svc.stop.load(Ordering::Relaxed) {
+                let Ok((client, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                if svc.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if svc.active.load(Ordering::Relaxed) >= 96 {
+                    continue;
+                }
+                svc.active.fetch_add(1, Ordering::Relaxed);
+                let (worker, path, script) = (svc.clone(), path.clone(), script.clone());
+                if thread::Builder::new()
+                    .spawn(move || {
+                        let _ = worker.serve(client, &path, &script);
+                        worker.active.fetch_sub(1, Ordering::Relaxed);
+                    })
+                    .is_err()
+                {
+                    svc.active.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        })?;
+        Ok(())
+    }
+}
+
+fn target(line: &str) -> Option<&str> {
+    let host = line
+        .strip_prefix("CONNECT ")?
+        .split_once(" HTTP/1.")?
+        .0
+        .strip_suffix(":443")?;
+    (host.len() <= 253
+        && host.contains('.')
+        && host.parse::<IpAddr>().is_err()
+        && host.split('.').all(|s| {
+            !s.is_empty()
+                && s.len() <= 63
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }))
+    .then_some(host)
+}
+
+fn relay(mut client: TcpStream, mut remote: TcpStream) -> io::Result<()> {
+    let mut input = client.try_clone()?;
+    let mut output = remote.try_clone()?;
+    let upload = thread::Builder::new().spawn(move || {
+        let result = io::copy(&mut input, &mut output);
+        let _ = output.shutdown(Shutdown::Write);
+        result
+    })?;
+    let result = io::copy(&mut remote, &mut client);
+    let _ = client.shutdown(Shutdown::Both);
+    let _ = remote.shutdown(Shutdown::Both);
+    upload.join().map_err(|_| io::Error::other("relay"))??;
+    result.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    #[test]
+    fn prefix_boundaries() {
+        for ip in [
+            "104.16.0.0",
+            "104.27.255.255",
+            "2606:4700::1",
+            "2a06:98c7::1",
+        ] {
+            assert!(cloudflare(ip.parse().unwrap()));
+        }
+        for ip in [
+            "104.15.255.255",
+            "104.28.0.0",
+            "127.0.0.1",
+            "::1",
+            "2a06:98c8::1",
+        ] {
+            assert!(!cloudflare(ip.parse().unwrap()));
+        }
+    }
+    #[test]
+    fn only_https_domain_tunnels() {
+        assert_eq!(
+            target("CONNECT example.com:443 HTTP/1.1"),
+            Some("example.com")
+        );
+        for line in [
+            "CONNECT 127.0.0.1:443 HTTP/1.1",
+            "CONNECT example.com:80 HTTP/1.1",
+            "GET / HTTP/1.1",
+            "CONNECT a@b.com:443 HTTP/1.1",
+        ] {
+            assert!(target(line).is_none());
+        }
+    }
+    #[test]
+    fn failure_penalty_decays() {
+        let svc = Service::default();
+        let ip = "104.16.1.1".parse().unwrap();
+        svc.sample(ip, None);
+        assert!(svc.sample(ip, Some(10)) > 0);
+        for _ in 0..30 {
+            svc.sample(ip, Some(10));
+        }
+        assert_eq!(svc.sample(ip, Some(10)), 0);
+    }
+    fn start() -> (Arc<Service>, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = Arc::new(Service::default());
+        svc.listen(listener, "/test.pac".into()).unwrap();
+        (svc, addr)
+    }
+    #[test]
+    fn local_pac_and_rejection() {
+        let (svc, addr) = start();
+        for (request, expected) in [
+            ("GET /test.pac", format!("PROXY {addr}; DIRECT")),
+            ("CONNECT localhost:443", "403 Forbidden".into()),
+        ] {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(stream, "{request} HTTP/1.1\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.contains(&expected));
+        }
+        svc.close();
+    }
+    #[test]
+    fn race_and_relay() {
+        let svc = Arc::new(Service::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let outgoing = svc.race(vec![listener.local_addr().unwrap()]).unwrap();
+        let peer = listener.accept().unwrap().0;
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let input = listener.accept().unwrap().0;
+        let worker = thread::spawn(move || relay(input, outgoing));
+        for (mut sender, mut recipient) in [(&client, &peer), (&peer, &client)] {
+            recipient
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            sender.write_all(b"test").unwrap();
+            let mut data = [0; 4];
+            recipient.read_exact(&mut data).unwrap();
+            assert_eq!(&data, b"test");
+        }
+        peer.shutdown(Shutdown::Write).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        worker.join().unwrap().unwrap();
+    }
+    #[test]
+    #[ignore = "requires public network access"]
+    fn live_pac() {
+        use std::ptr::null;
+        use windows_sys::Win32::{Foundation::GlobalFree, Networking::WinHttp::*};
+        let (svc, addr) = start();
+        let script: Vec<_> = format!("http://{addr}/test.pac")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe {
+            let session = WinHttpOpen(null(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0);
+            assert!(!session.is_null());
+            for (url, expected) in [
+                (
+                    "https://www.cloudflare.com/",
+                    WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                ),
+                ("http://example.com/", WINHTTP_ACCESS_TYPE_NO_PROXY),
+            ] {
+                let url: Vec<_> = url.encode_utf16().chain([0]).collect();
+                let mut options: WINHTTP_AUTOPROXY_OPTIONS = std::mem::zeroed();
+                options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+                options.lpszAutoConfigUrl = script.as_ptr();
+                let mut info: WINHTTP_PROXY_INFO = std::mem::zeroed();
+                assert_ne!(
+                    WinHttpGetProxyForUrl(session, url.as_ptr(), &mut options, &mut info),
+                    0,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                GlobalFree(info.lpszProxy.cast());
+                GlobalFree(info.lpszProxyBypass.cast());
+                assert_eq!(info.dwAccessType, expected);
+            }
+            WinHttpCloseHandle(session);
+        }
+        svc.close();
+    }
+    #[test]
+    #[ignore = "requires public network access"]
+    fn live_https() {
+        let (svc, addr) = start();
+        let status = std::process::Command::new("curl.exe")
+            .args([
+                "--proxy",
+                &format!("http://{addr}"),
+                "--max-time",
+                "12",
+                "-sS",
+                "-o",
+                "NUL",
+                "https://www.cloudflare.com/",
+            ])
+            .status()
+            .unwrap();
+        svc.close();
+        assert!(status.success());
+        assert_eq!(svc.tunnels.load(Ordering::Relaxed), 1);
+    }
+}

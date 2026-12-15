@@ -1,20 +1,31 @@
-use crate::update::handoff::{check, current_user_event, process_has_current_user, wide, Handle};
+use crate::update::handoff::{
+    check, current_user_event, current_user_sid, process_has_current_user, wide, Handle,
+};
+use crate::windows_ui::RouteAuthorization;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fmt::Write as _,
-    io,
-    os::windows::ffi::OsStringExt,
+    fs::{self, OpenOptions},
+    io::{self, Read},
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
+    process::Command,
     ptr::{null, null_mut},
 };
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{ERROR_CANCELLED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+            WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
+        Storage::FileSystem::FILE_SHARE_READ,
         System::{
             Com::{
-                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+                CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+                COINIT_DISABLE_OLE1DDE,
             },
             Threading::{
                 GetCurrentProcessId, OpenEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent,
@@ -25,8 +36,8 @@ use windows_sys::{
         },
         UI::{
             Shell::{
-                IsUserAnAdmin, ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
-                SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                FOLDERID_ProgramFiles, IsUserAnAdmin, SHGetKnownFolderPath, ShellExecuteExW,
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
             },
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
@@ -37,6 +48,84 @@ const ARGUMENT: &str = "--route-elevation";
 const READY_TIMEOUT_MS: u32 = 15_000;
 const COMMIT_TIMEOUT_MS: u32 = 20_000;
 const EXIT_TIMEOUT_MS: u32 = 30_000;
+const SETUP_NAME: &str = "campus-route-setup.exe";
+const PAYLOAD_NAME: &str = "campus-route-runtime.exe";
+const LAUNCHER_SHA256: Option<&str> = option_env!("CNG_ROUTE_LAUNCHER_SHA256");
+
+pub(crate) fn bundled_setup() -> Option<PathBuf> {
+    LAUNCHER_SHA256?;
+    let current = std::env::current_exe().ok()?;
+    let directory = current.parent()?;
+    let launcher = directory.join(SETUP_NAME);
+    (launcher.is_file() || directory.join(PAYLOAD_NAME).is_file()).then_some(launcher)
+}
+
+fn enrollment_present(status: io::Result<bool>) -> io::Result<bool> {
+    match status {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => Ok(true),
+        Err(error)
+            if [ERROR_FILE_NOT_FOUND as i32, ERROR_PATH_NOT_FOUND as i32]
+                .into_iter()
+                .any(|code| error.raw_os_error() == Some(code)) =>
+        {
+            Ok(false)
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn enrollment_exists() -> io::Result<bool> {
+    let mut path = null_mut();
+    let result = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path) };
+    if result < 0 || path.is_null() {
+        return Err(io::Error::other("Windows Program Files unavailable"));
+    }
+    let program_files = unsafe {
+        let length = (0..).take_while(|&index| *path.add(index) != 0).count();
+        let result = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(
+            path, length,
+        )));
+        CoTaskMemFree(path.cast());
+        result
+    };
+    let protected_runtime = program_files
+        .join("CampusNetworkGuardianRoutes")
+        .join(current_user_sid()?)
+        .join("route-guardian.exe");
+    // An ordinary user cannot inspect the registered worker. Access denied at
+    // the SID-specific protected path also recognizes the standalone setup.
+    enrollment_present(fs::symlink_metadata(protected_runtime).map(|attrs| attrs.is_file()))
+}
+
+fn same_launcher(mut bytes: impl Read, expected: &str) -> io::Result<bool> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let mut hasher = Sha256::new();
+    let length = io::copy(&mut bytes.by_ref().take(MAX_BYTES + 1), &mut hasher)?;
+    Ok(length <= MAX_BYTES && format!("{:x}", hasher.finalize()) == expected)
+}
+
+fn enroll_bundled(launcher: &Path) -> Result<RouteAuthorization, &'static str> {
+    let unavailable = "无法验证登录选路组件，请重新安装当前版本。";
+    let expected = LAUNCHER_SHA256.ok_or(unavailable)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(launcher)
+        .map_err(|_| unavailable)?;
+    if !same_launcher(&mut file, expected).map_err(|_| unavailable)? {
+        return Err(unavailable);
+    }
+    // Hold a handle denying write and delete while this path is used for both
+    // the ordinary launch and the helper's subsequent interactive UAC launch.
+    let status = Command::new(launcher).arg("--from-app").status();
+    drop(file);
+    match status.ok().and_then(|status| status.code()) {
+        Some(0) => Ok(RouteAuthorization::NextSignIn),
+        Some(2) => Err("已取消管理员授权，当前守护继续运行。"),
+        Some(3) => Err("本机已有选路登记。更换线路前请先取消原登记。"),
+        _ => Err("未能登记登录选路，请用当前 Windows 账号完成授权。"),
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Handoff {
@@ -184,8 +273,16 @@ fn request_inner(owner: isize) -> io::Result<()> {
     ensure_child_running(&child)
 }
 
-pub(crate) fn request(owner: isize) -> Result<(), &'static str> {
+pub(crate) fn request(owner: isize) -> Result<RouteAuthorization, &'static str> {
     let restart = crate::restart::reserve().ok_or("正在安装更新，请稍后重新保存设置。")?;
+    match enrollment_exists() {
+        Ok(true) => return Ok(RouteAuthorization::NextSignIn),
+        Ok(false) => {}
+        Err(_) => return Err("无法检查登录选路登记，当前守护继续运行。"),
+    }
+    if let Some(launcher) = bundled_setup() {
+        return enroll_bundled(&launcher);
+    }
     request_inner(owner).map_err(|error| {
         if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
             "已取消管理员授权，当前守护继续运行。"
@@ -198,7 +295,7 @@ pub(crate) fn request(owner: isize) -> Result<(), &'static str> {
         }
     })?;
     restart.keep_until_exit();
-    Ok(())
+    Ok(RouteAuthorization::LegacyRestart)
 }
 
 fn process_image(process: &Handle) -> io::Result<PathBuf> {
@@ -273,6 +370,36 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn detects_a_protected_existing_enrollment_without_read_access() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+            ERROR_SHARING_VIOLATION,
+        };
+        assert!(enrollment_present(Ok(true)).unwrap());
+        assert!(!enrollment_present(Ok(false)).unwrap());
+        for code in [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND] {
+            assert!(!enrollment_present(Err(io::Error::from_raw_os_error(code as i32))).unwrap());
+        }
+        assert!(enrollment_present(Err(io::Error::from_raw_os_error(
+            ERROR_ACCESS_DENIED as i32
+        )))
+        .unwrap());
+        assert!(enrollment_present(Err(io::Error::from_raw_os_error(
+            ERROR_SHARING_VIOLATION as i32
+        )))
+        .is_err());
+    }
+
+    #[test]
+    fn requires_the_packaged_launcher_bytes_before_starting_setup() {
+        use sha2::{Digest, Sha256};
+        let original = b"published setup launcher";
+        let expected = format!("{:x}", Sha256::digest(original));
+        assert!(same_launcher(&mut original.as_slice(), &expected).unwrap());
+        assert!(!same_launcher(&mut b"replaced launcher".as_slice(), &expected).unwrap());
     }
 
     #[test]

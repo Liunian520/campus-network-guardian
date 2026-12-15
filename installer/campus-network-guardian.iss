@@ -1,13 +1,16 @@
 ﻿; Build with tools/build-installer.ps1. This script never bundles user settings,
 ; credentials, logs, or the developer's running executable.
 #ifndef AppVersion
-  #define AppVersion "0.7.4"
+  #define AppVersion "0.7.5"
 #endif
 #ifndef RepoRoot
   #define RepoRoot ExtractFileDir(ExtractFileDir(__FILE__))
 #endif
 #ifndef SourceExe
   #define SourceExe RepoRoot + "\target\installer-build\x86_64-pc-windows-msvc\release\campus-network-guardian.exe"
+#endif
+#ifndef RoutePayloadDir
+  #define RoutePayloadDir RepoRoot + "\target\startup-route-setup"
 #endif
 #ifndef SetupOutputDir
   #define SetupOutputDir RepoRoot + "\dist"
@@ -66,6 +69,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
+Source: "{#RoutePayloadDir}\campus-route-setup.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: IsRegisteredMode
+Source: "{#RoutePayloadDir}\campus-route-runtime.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: IsRegisteredMode
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion; Check: IsRegisteredMode
 Source: "{#RepoRoot}\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion; Check: IsRegisteredMode
 Source: "{#RepoRoot}\installer\languages\INNO-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion; Check: IsRegisteredMode
@@ -90,22 +95,18 @@ const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValueName = 'CampusNetworkGuardian';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\CampusNetworkGuardian.Windows_is1';
-  UpdateReadyPrefix = 'CampusNetworkGuardian.UpdateReady.';
   GuardianQuitCommand = 204;
   GuardianCommandMessage = $0111;
   ProcessQueryLimitedInformation = $1000;
   ProcessSynchronize = $100000;
   WaitObject0 = 0;
   WaitTimeout = 258;
-  EventModifyState = 2;
   MoveFileReplaceExisting = 1;
   MoveFileWriteThrough = 8;
 
 var
   PendingAutostartSelection, DesiredAutostartSelection: Boolean;
   UpdateBackupPath, UpdateRestartPath: String;
-  UpdateOwnerProcess: Cardinal;
-  UpdateReadyEvent: String;
   UpdateCompleted: Boolean;
 
 function FindGuardianWindow(Parent, After: HWND; ClassName: String;
@@ -127,10 +128,6 @@ function MoveGuardianFile(const Source, Destination: String; Flags: Cardinal): B
   external 'MoveFileExW@kernel32.dll stdcall';
 function GuardianIsAdmin: Boolean;
   external 'IsUserAnAdmin@shell32.dll stdcall';
-function OpenGuardianEvent(Access: Cardinal; Inherit: Boolean; const Name: String): Cardinal;
-  external 'OpenEventW@kernel32.dll stdcall';
-function SignalGuardianEvent(Handle: Cardinal): Boolean;
-  external 'SetEvent@kernel32.dll stdcall';
 
 function HasSwitch(const SwitchName: String): Boolean;
 var
@@ -172,28 +169,6 @@ begin
   Result := CanonicalExecutable(ExpandConstant('{app}\{#AppExeName}'));
 end;
 
-function ValidateUpdateHandoff: Boolean;
-var
-  OwnerText, Suffix: String;
-  Owner, Index: Integer;
-begin
-  OwnerText := ExpandConstant('{param:GUARDIANOWNER|}');
-  UpdateReadyEvent := ExpandConstant('{param:GUARDIANREADY|}');
-  Result := (OwnerText = '') and (UpdateReadyEvent = '');
-  if Result then
-    Exit;
-  Owner := StrToIntDef(OwnerText, 0);
-  if (Owner <= 0) or (Length(UpdateReadyEvent) <> Length(UpdateReadyPrefix) + 32) or
-    (Copy(UpdateReadyEvent, 1, Length(UpdateReadyPrefix)) <> UpdateReadyPrefix) then
-    Exit;
-  Suffix := UpperCase(Copy(UpdateReadyEvent, Length(UpdateReadyPrefix) + 1, 32));
-  for Index := 1 to Length(Suffix) do
-    if Pos(Copy(Suffix, Index, 1), '0123456789ABCDEF') = 0 then
-      Exit;
-  UpdateOwnerProcess := Owner;
-  Result := True;
-end;
-
 function ValidateUpdateTarget: String;
 var
   Directory, RegisteredDirectory, Target: String;
@@ -205,8 +180,12 @@ begin
     Result := '自动更新必须在普通用户权限下执行。';
     Exit;
   end;
-  if not ValidateUpdateHandoff then begin
-    Result := '自动更新的进程交接参数无效。';
+  { v0.7.4 sends these switches when the running app is elevated. That app may
+    be managing the live network routes. Let it continue until the next logon. }
+  if (ExpandConstant('{param:GUARDIANOWNER|}') <> '') or
+    (ExpandConstant('{param:GUARDIANREADY|}') <> '') then begin
+    Log('Deferred automatic update from an elevated guardian until the next Windows logon.');
+    Result := '管理员权限下运行的校园网守护将继续工作。请在下次正常登录 Windows 后更新。';
     Exit;
   end;
   Directory := ExpandConstant('{param:DIR|}');
@@ -227,21 +206,6 @@ begin
     not GetPackedVersion(ExpandConstant('{srcexe}'), SetupVersion) or
     (ComparePackedVersion(CurrentVersion, SetupVersion) >= 0) then
     Result := '无法确认当前版本低于更新版本。';
-end;
-
-function NotifyUpdateOwner: Boolean;
-var
-  Signal: Cardinal;
-begin
-  Result := False;
-  Signal := OpenGuardianEvent(EventModifyState, False, 'Local\' + UpdateReadyEvent);
-  if Signal = 0 then
-    Exit;
-  try
-    Result := SignalGuardianEvent(Signal);
-  finally
-    CloseGuardianHandle(Signal);
-  end;
 end;
 
 function MatchesRunExecutable(const Command, Expected: String): Boolean;
@@ -347,7 +311,7 @@ begin
     NextWindow := FindGuardianWindow(0, Window, GuardianWindowClass, 0);
     ProcessId := 0;
     GuardianWindowProcess(Window, ProcessId);
-    if (ProcessId <> 0) and ((UpdateOwnerProcess = 0) or (ProcessId = UpdateOwnerProcess)) then begin
+    if ProcessId <> 0 then begin
       Process := OpenGuardianProcess(
         ProcessQueryLimitedInformation or ProcessSynchronize, False, ProcessId);
       if Process = 0 then begin
@@ -380,14 +344,7 @@ begin
             Result := '校园网守护进程发生变化。请从托盘退出该程序后重试。';
             Exit;
           end;
-          { The elevated owner closes its own window after our independent
-            verification and backup. An ordinary updater can request Quit. }
-          if UpdateOwnerProcess <> 0 then begin
-            if not NotifyUpdateOwner then begin
-              Result := '无法通知校园网守护接续自动更新，已取消更新。';
-              Exit;
-            end;
-          end else if not PostMessage(Window, GuardianCommandMessage, GuardianQuitCommand, 0) then begin
+          if not PostMessage(Window, GuardianCommandMessage, GuardianQuitCommand, 0) then begin
             Result := '无法正常退出已安装的校园网守护。请从托盘退出后重试。';
             Exit;
           end;

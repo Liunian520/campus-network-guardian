@@ -627,6 +627,22 @@ function Invoke-TestAutoUpdate {
             Invoke-TestProcess -Executable $setupExecutable -Stage $wrongMode -LogPath $wrongLogPath -Arguments $wrongArguments -StartsApplication -ExpectedExitCode 7
             Assert-Condition -Condition (-not $script:testApplicationProcess.HasExited) -Message 'A rejected update exited the portable application.'
             $arguments += '/GUARDIANPORTABLE'
+        } else {
+            $handoffStage = 'automatic-update-defers-elevated-handoff'
+            $handoffLog = Join-Path $smokeDirectory "$handoffStage.log"
+            $eventName = 'CampusNetworkGuardian.UpdateReady.' + [guid]::NewGuid().ToString('N')
+            $ready = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "Local\$eventName")
+            try {
+                $handoffArguments = $arguments[0..($arguments.Count - 2)] + @(
+                    "/LOG=`"$handoffLog`"", "/GUARDIANOWNER=$oldProcessId", "/GUARDIANREADY=$eventName"
+                )
+                Invoke-TestProcess -Executable $setupExecutable -Stage $handoffStage -LogPath $handoffLog -Arguments $handoffArguments -StartsApplication -ExpectedExitCode 7
+                Assert-Condition -Condition (-not $ready.WaitOne(0)) -Message 'The deferred updater signaled the elevated handoff event.'
+                Assert-Condition -Condition (-not $script:testApplicationProcess.HasExited) -Message 'Deferring the elevated update exited the older guardian.'
+                Assert-Condition -Condition ((Get-Content -LiteralPath $handoffLog -Raw) -match 'Deferred automatic update from an elevated guardian') -Message 'The installer did not explicitly defer the elevated update.'
+            } finally {
+                $ready.Dispose()
+            }
         }
         Invoke-TestProcess -Executable $setupExecutable -Stage $Stage -LogPath $logPath -Arguments $arguments -StartsApplication
         Assert-Condition -Condition $script:testApplicationProcess.WaitForExit(10000) -Message 'The updater did not exit the older guardian.'
@@ -668,6 +684,16 @@ function Assert-InstalledFiles {
     Assert-Condition -Condition (Test-Path -LiteralPath $applicationExecutable -PathType Leaf) -Message 'The application was not installed in the current-user test location.'
     $version = (Get-Item -LiteralPath $applicationExecutable).VersionInfo
     Assert-Condition -Condition (Test-WindowsBinaryVersion -VersionInfo $version -ExpectedVersion $ExpectedVersion) -Message 'The installed application version does not match the installer.'
+    $routeSetupPath = Join-Path $applicationDirectory 'campus-route-setup.exe'
+    $routeRuntimePath = Join-Path $applicationDirectory 'campus-route-runtime.exe'
+    Assert-Condition -Condition (Test-Path -LiteralPath $routeSetupPath -PathType Leaf) -Message 'The installed route setup launcher is missing.'
+    Assert-Condition -Condition (Test-Path -LiteralPath $routeRuntimePath -PathType Leaf) -Message 'The installed route runtime is missing.'
+    $routeSetupHash = (Get-FileHash -LiteralPath $routeSetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $applicationBytes = [IO.File]::ReadAllBytes($applicationExecutable)
+    Assert-Condition -Condition ([Text.Encoding]::ASCII.GetString($applicationBytes).Contains($routeSetupHash)) -Message 'The installed application is not pinned to the installed route launcher.'
+    $runtimeHash = (Get-FileHash -LiteralPath $routeRuntimePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $routeSetupBytes = [IO.File]::ReadAllBytes($routeSetupPath)
+    Assert-Condition -Condition ([Text.Encoding]::ASCII.GetString($routeSetupBytes).Contains($runtimeHash)) -Message 'The installed route launcher is not pinned to the installed runtime.'
     Assert-Condition -Condition (Test-Path -LiteralPath (Join-Path $applicationDirectory 'LICENSE.txt') -PathType Leaf) -Message 'The installed license is missing.'
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallKeyPath, $false)
     Assert-Condition -Condition ($null -ne $key) -Message 'The installation was not registered under the current user.'
@@ -731,6 +757,9 @@ function Assert-ConfigurationPreserved {
 
 function Assert-UninstalledFiles {
     Assert-Condition -Condition (-not (Test-Path -LiteralPath $applicationExecutable)) -Message 'Uninstall left the installed application executable.'
+    foreach ($routeFile in @('campus-route-setup.exe', 'campus-route-runtime.exe')) {
+        Assert-Condition -Condition (-not (Test-Path -LiteralPath (Join-Path $applicationDirectory $routeFile))) -Message "Uninstall left the bundled $routeFile."
+    }
     Assert-Condition -Condition (-not (Test-Path -LiteralPath $shortcutPath)) -Message 'Uninstall left the Start menu shortcut.'
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallKeyPath, $false)
     if ($null -ne $key) {

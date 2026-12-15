@@ -216,6 +216,11 @@ fn sid_text(sid: PSID) -> io::Result<String> {
     Ok(unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(sid_buffer, length)) })
 }
 
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    sid_text(TokenUserData::read(&token)?.sid())
+}
+
 fn event_with_descriptor(name: &str, descriptor: &str) -> io::Result<Handle> {
     let descriptor = wide(OsStr::new(descriptor));
     let mut attributes = SECURITY_ATTRIBUTES {

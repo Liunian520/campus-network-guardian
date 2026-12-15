@@ -13,6 +13,7 @@ $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $manifestPath = Join-Path $repositoryRoot 'Cargo.toml'
 $installerScript = Join-Path $repositoryRoot 'installer\campus-network-guardian.iss'
 $buildDirectory = Join-Path $repositoryRoot 'target\installer-build'
+$routePayloadDirectory = Join-Path $repositoryRoot 'target\startup-route-setup'
 $outputDirectory = Join-Path $repositoryRoot 'dist'
 $rustTarget = 'x86_64-pc-windows-msvc'
 
@@ -76,7 +77,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $repositoryRoot 'LICENSE') -PathType
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 
 Push-Location -LiteralPath $repositoryRoot
+$previousRoutePin = [Environment]::GetEnvironmentVariable('CNG_ROUTE_LAUNCHER_SHA256', 'Process')
 try {
+    & (Join-Path $PSScriptRoot 'build-route-setup.ps1') -BinariesOnly | Out-Null
+    $routeLauncher = Join-Path $routePayloadDirectory 'campus-route-setup.exe'
+    $routePin = (Get-FileHash -LiteralPath $routeLauncher -Algorithm SHA256).Hash.ToLowerInvariant()
+    [Environment]::SetEnvironmentVariable('CNG_ROUTE_LAUNCHER_SHA256', $routePin, 'Process')
     & cargo.exe build --release --locked --bin campus-network-guardian --target $rustTarget --target-dir $buildDirectory
     if ($LASTEXITCODE -ne 0) {
         throw "Rust build failed with exit code $LASTEXITCODE."
@@ -89,12 +95,17 @@ try {
     if (-not (Test-WindowsBinaryVersion -VersionInfo $binaryVersion -ExpectedVersion $applicationVersion)) {
         throw "Windows executable version '$($binaryVersion.ProductVersion)' does not match Cargo $applicationVersion."
     }
+    $applicationBytes = [IO.File]::ReadAllBytes($applicationPath)
+    if (-not [Text.Encoding]::ASCII.GetString($applicationBytes).Contains($routePin)) {
+        throw 'The built application does not contain the route launcher integrity pin.'
+    }
 
     $compilerArguments = @(
         '/Qp',
         "/DAppVersion=$applicationVersion",
         "/DRepoRoot=$repositoryRoot",
         "/DSourceExe=$applicationPath",
+        "/DRoutePayloadDir=$routePayloadDirectory",
         "/DSetupOutputDir=$outputDirectory",
         "/F$setupBaseName",
         $installerScript
@@ -109,5 +120,6 @@ try {
     Write-Host "Installer built: $setupPath"
     Get-Item -LiteralPath $setupPath
 } finally {
+    [Environment]::SetEnvironmentVariable('CNG_ROUTE_LAUNCHER_SHA256', $previousRoutePin, 'Process')
     Pop-Location
 }

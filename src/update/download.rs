@@ -997,7 +997,15 @@ fn parse_github(current: &str, body: &[u8]) -> io::Result<CheckDetails> {
         });
     }
 
-    let name = installer_name(version);
+    let exe = installer_name(version);
+    let (name, payload) = if release.assets.iter().any(|asset| asset.name == exe) {
+        (exe, Payload::Installer)
+    } else {
+        (
+            format!("campus-network-guardian-{version}-windows-x64-setup.zip"),
+            Payload::Zip,
+        )
+    };
     let mut installers = release.assets.iter().filter(|asset| asset.name == name);
     let installer = installers
         .next()
@@ -1021,7 +1029,7 @@ fn parse_github(current: &str, body: &[u8]) -> io::Result<CheckDetails> {
                 path: format!("/{}", installer_url(version, &name)),
             },
             resolved: None,
-            payload: Payload::Installer,
+            payload,
             family: Family::Mirror,
             size: installer.size,
             digest,
@@ -1034,7 +1042,7 @@ fn parse_github(current: &str, body: &[u8]) -> io::Result<CheckDetails> {
                 ),
             },
             resolved: None,
-            payload: Payload::Installer,
+            payload,
             family: Family::Github,
             size: installer.size,
             digest,
@@ -1048,7 +1056,7 @@ fn parse_github(current: &str, body: &[u8]) -> io::Result<CheckDetails> {
             #[cfg(test)]
             digest,
             candidates,
-            official: Some(VerifiedInstaller {
+            official: (payload == Payload::Installer).then(|| VerifiedInstaller {
                 size: installer.size,
                 digest,
                 version: version.into(),
@@ -1087,12 +1095,28 @@ fn select_observations(
                 std::cmp::Ordering::Less => Some(github),
                 std::cmp::Ordering::Greater => Some(service),
                 std::cmp::Ordering::Equal => {
-                    service.candidates.extend(github.candidates);
-                    service.official = github.official;
-                    if service.details.changelog.is_empty() {
-                        service.details.changelog = github.details.changelog;
+                    // A standalone official EXE binds the payload after extraction.
+                    // Without it, only byte-identical ZIP mirrors can share a release.
+                    if github.official.is_none() {
+                        service.candidates.retain(|candidate| {
+                            github.candidates.iter().any(|official| {
+                                official.payload == Payload::Zip
+                                    && candidate.payload == Payload::Zip
+                                    && official.size == candidate.size
+                                    && official.digest == candidate.digest
+                            })
+                        });
                     }
-                    Some(service)
+                    if service.candidates.is_empty() {
+                        Some(github)
+                    } else {
+                        service.candidates.extend(github.candidates);
+                        service.official = github.official;
+                        if service.details.changelog.is_empty() {
+                            service.details.changelog = github.details.changelog;
+                        }
+                        Some(service)
+                    }
                 }
             }
         }
@@ -1785,6 +1809,94 @@ mod tests {
         metadata["file_size"] = json!(bytes.len());
         metadata["sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
         parse("0.6.7", &metadata).unwrap().unwrap()
+    }
+
+    fn github_zip_metadata(bytes: &[u8]) -> Value {
+        let mut metadata = metadata();
+        let asset = &mut metadata["assets"][0];
+        let name = "campus-network-guardian-0.10.0-windows-x64-setup.zip";
+        asset["name"] = json!(name);
+        asset["browser_download_url"] = json!(installer_url("0.10.0", name));
+        asset["size"] = json!(bytes.len());
+        asset["digest"] = json!(format!("sha256:{:x}", Sha256::digest(bytes)));
+        metadata
+    }
+
+    #[test]
+    fn github_setup_zip_downloads_and_stages_the_exact_installer() {
+        let inner = pe();
+        let bytes = installer_zip(&installer_name("0.10.0"), &inner);
+        let release = parse("0.6.7", &github_zip_metadata(&bytes))
+            .unwrap()
+            .unwrap();
+        let transport = FakeTransport(|url: &Url, range: Option<(u64, u64)>| {
+            assert!(url.path.ends_with("-setup.zip"));
+            if url.host == MIRROR {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            assert_eq!(url.host, "github.com");
+            Ok(response(&bytes, range, bytes.len() as u64))
+        });
+        let (path, mut output) = file();
+        let result = download_with(&release, &mut output, &transport);
+        drop(output);
+        let actual = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap().source(), "GitHub · 单线程");
+        assert_eq!(actual, inner);
+    }
+
+    #[test]
+    fn github_setup_zip_metadata_requires_exact_name_url_size_and_digest() {
+        for (field, value) in [
+            (
+                "name",
+                json!("campus-network-guardian-0.10.0-windows-x64-portable.zip"),
+            ),
+            (
+                "browser_download_url",
+                json!(installer_url("0.10.0", &installer_name("0.10.0"))),
+            ),
+            ("size", json!(0)),
+            ("digest", Value::Null),
+        ] {
+            let mut metadata = github_zip_metadata(b"zip");
+            metadata["assets"][0][field] = value;
+            assert!(parse("0.6.7", &metadata).is_err(), "{field}");
+        }
+        let mut metadata = github_zip_metadata(b"zip");
+        let duplicate = metadata["assets"][0].clone();
+        metadata["assets"].as_array_mut().unwrap().push(duplicate);
+        assert!(parse("0.6.7", &metadata).is_err());
+    }
+
+    #[test]
+    fn github_zip_only_merges_first_party_candidates_with_matching_archive_metadata() {
+        let github_body = serde_json::to_vec(&github_zip_metadata(b"matching")).unwrap();
+        for bytes in [b"matching".as_slice(), b"conflict", b"short"] {
+            let service = service_zip_release(bytes);
+            let checked = select_observations(
+                Ok(CheckDetails {
+                    details: Some(service.details.clone()),
+                    release: Some(service),
+                }),
+                parse_github("0.6.7", &github_body),
+            )
+            .unwrap();
+            let selected = checked.release.unwrap();
+            assert_eq!(
+                selected
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.family == Family::Service),
+                bytes == b"matching",
+                "first-party ZIP bytes {bytes:?}",
+            );
+            assert!(selected
+                .candidates
+                .iter()
+                .any(|candidate| candidate.family == Family::Github));
+        }
     }
 
     #[test]

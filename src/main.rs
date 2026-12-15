@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analytics;
+mod cf;
 mod connectivity_diagnostics;
 mod diagnostics;
 mod recovery;
@@ -14,6 +15,7 @@ use campus_network_guardian::{
     controller::{Action, Controller},
     network,
     portal::{DialState, PortalClient, PortalError, PortalStatus},
+    route_owner::RouteOwner,
     routing::{RoutePreference, RouteTarget},
     wifi_mac,
 };
@@ -32,7 +34,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows_ui::{Event, Settings};
+use windows_ui::{Event, RouteSave, Settings};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedConfig {
@@ -45,7 +47,7 @@ struct SavedConfig {
 }
 
 impl SavedConfig {
-    fn identities(&self) -> impl Iterator<Item = &network::NetworkIdentity> {
+    fn identities(&self) -> impl DoubleEndedIterator<Item = &network::NetworkIdentity> {
         std::iter::once(&self.identity).chain(self.secondary_identity.as_ref())
     }
 
@@ -55,10 +57,23 @@ impl SavedConfig {
             .is_none_or(|secondary| self.identity.adapter_id != secondary.adapter_id)
     }
 
-    fn needs_route_elevation(&self, can_adjust_routes: bool) -> bool {
-        !can_adjust_routes
+    fn route_save(&self, previous: Option<&Self>, access: RouteAccess) -> RouteSave {
+        if access == RouteAccess::Enrolled
+            && previous.is_some_and(|saved| {
+                !saved.identities().eq(self.identities())
+                    && !saved.identities().rev().eq(self.identities())
+            })
+        {
+            return RouteSave::ResetEnrollment;
+        }
+        if matches!(access, RouteAccess::NeedsAdmin | RouteAccess::CanEnroll)
             && self.identities().any(is_whut_isp)
             && self.identities().any(|identity| identity.ssid.is_none())
+        {
+            RouteSave::Authorize
+        } else {
+            RouteSave::Unchanged
+        }
     }
 
     fn from_settings(
@@ -349,7 +364,10 @@ mod startup_tests {
     #[test]
     fn save_requests_admin_only_for_a_whut_isp_and_ethernet_pair() {
         let mut config = fake_config();
-        assert!(!config.needs_route_elevation(false));
+        assert_eq!(
+            config.route_save(None, RouteAccess::NeedsAdmin),
+            RouteSave::Unchanged
+        );
 
         let wifi = network::NetworkIdentity {
             adapter_id: "wireless".into(),
@@ -357,15 +375,37 @@ mod startup_tests {
             ..config.identity.clone()
         };
         config.secondary_identity = Some(wifi.clone());
-        assert!(config.needs_route_elevation(false));
-        assert!(!config.needs_route_elevation(true));
+        for access in [RouteAccess::NeedsAdmin, RouteAccess::CanEnroll] {
+            assert_eq!(config.route_save(None, access), RouteSave::Authorize);
+        }
+        for access in [RouteAccess::Owner, RouteAccess::Enrolled] {
+            assert_eq!(config.route_save(None, access), RouteSave::Unchanged);
+        }
+        let mut changed = config.clone();
+        let second = changed.secondary_identity.as_mut().unwrap();
+        std::mem::swap(&mut changed.identity, second);
+        assert_eq!(
+            changed.route_save(Some(&config), RouteAccess::Enrolled),
+            RouteSave::Unchanged
+        );
+        changed.identity.gateway = "10.123.123.1".parse().unwrap();
+        assert_eq!(
+            changed.route_save(Some(&config), RouteAccess::Enrolled),
+            RouteSave::ResetEnrollment
+        );
 
         let mut wired = wifi;
         wired.ssid = None;
         config.secondary_identity = Some(wired);
-        assert!(!config.needs_route_elevation(false));
+        assert_eq!(
+            config.route_save(None, RouteAccess::NeedsAdmin),
+            RouteSave::Unchanged
+        );
         config.secondary_identity.as_mut().unwrap().ssid = Some(b"WHUT-DORM".to_vec());
-        assert!(!config.needs_route_elevation(false));
+        assert_eq!(
+            config.route_save(None, RouteAccess::NeedsAdmin),
+            RouteSave::Unchanged
+        );
     }
 
     #[test]
@@ -900,11 +940,35 @@ fn connection_advice(state: network::ConnectionState, wifi: bool) -> Option<Advi
     Some(Advice::new(reason, action))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteAccess {
+    NeedsAdmin,
+    CanEnroll,
+    Enrolled,
+    Owner,
+    InUse,
+    Unavailable,
+}
+
+impl RouteAccess {
+    fn refresh(self) -> Self {
+        if matches!(self, Self::Owner | Self::InUse) {
+            return self;
+        }
+        match route_elevation::enrollment_exists() {
+            Ok(true) => Self::Enrolled,
+            Ok(false) if route_elevation::bundled_setup().is_some() => Self::CanEnroll,
+            Ok(false) => Self::NeedsAdmin,
+            Err(_) => Self::Unavailable,
+        }
+    }
+}
+
 fn apply_campus_route_preference(
     routing: &mut RoutePreference,
     networks: &[GuardedNetwork],
     now: Instant,
-    can_adjust_routes: bool,
+    access: RouteAccess,
 ) -> Option<&'static str> {
     let isp = networks.iter().find(|n| is_whut_isp(&n.identity));
     let ethernet = networks.iter().find(|n| n.identity.ssid.is_none());
@@ -912,8 +976,15 @@ fn apply_campus_route_preference(
         (Some(isp), Some(ethernet)) => Some((isp, ethernet)),
         _ => None,
     };
-    if targets.is_some() && !can_adjust_routes {
-        return Some("自动切换需以管理员身份运行");
+    if access != RouteAccess::Owner {
+        return targets.and_then(|_| match access {
+            RouteAccess::NeedsAdmin => Some("自动切换需以管理员身份运行"),
+            RouteAccess::CanEnroll => Some("保存认证设置并授权一次，启用登录选路"),
+            RouteAccess::Enrolled => Some("检测到已登记的登录选路组件"),
+            RouteAccess::InUse => Some("已由另一守护进程管理路由"),
+            RouteAccess::Unavailable => Some("暂时无法获取路由管理权限"),
+            RouteAccess::Owner => None,
+        });
     }
     let (selection, preferred, lone_connection) = if let Some((isp, ethernet)) = targets {
         let wifi_target = isp.route_target();
@@ -993,10 +1064,10 @@ fn worker(
     gate: Arc<Mutex<()>>,
     routing: Arc<Mutex<Option<RoutePreference>>>,
     diagnostics: ConnectionDiagnostics,
+    route_access: RouteAccess,
 ) {
     let mut networks = startup_networks(Instant::now(), config.as_ref(), windows_ui::read_password);
     configure_diagnostics(&diagnostics, &networks);
-    let can_adjust_routes = unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0;
     let mut route_message = None;
     display_networks(&status, &networks, route_message);
     let mut applied_generation = generation.load(Ordering::SeqCst);
@@ -1023,7 +1094,7 @@ fn worker(
                 let result = candidate.and_then(|candidate| {
                     save_config(&candidate)
                         .map_err(|_| "无法保存配置，已尝试恢复原凭据和自启动设置")?;
-                    let needs_elevation = candidate.needs_route_elevation(can_adjust_routes);
+                    let route_save = candidate.route_save(config.as_ref(), route_access.refresh());
                     let now = Instant::now();
                     let mut previous = std::mem::take(&mut networks);
                     networks = candidate
@@ -1045,7 +1116,7 @@ fn worker(
                     applied_generation = generation.load(Ordering::SeqCst);
                     configure_diagnostics(&diagnostics, &networks);
                     display_networks(&status, &networks, None);
-                    Ok(needs_elevation)
+                    Ok(route_save)
                 });
                 if let Err(message) = result {
                     for network in &mut networks {
@@ -1123,7 +1194,7 @@ fn worker(
                             preference,
                             &networks,
                             Instant::now(),
-                            can_adjust_routes,
+                            route_access.refresh(),
                         );
                     }
                 }
@@ -1149,6 +1220,25 @@ fn configure_diagnostics(diagnostics: &ConnectionDiagnostics, networks: &[Guarde
     diagnostics.configure(&roles);
 }
 
+fn restore_cf() {
+    if let Err(error) = cf::restore() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
+        let message: Vec<_> =
+            format!("Cloudflare 优选未能恢复代理设置，请检查 Windows 的代理脚本。\n{error}")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                windows_sys::w!("校园网守护"),
+                MB_ICONWARNING,
+            );
+        }
+    }
+}
+
 fn main() {
     if route_elevation::prepare_start().is_err() {
         return;
@@ -1159,6 +1249,7 @@ fn main() {
         }
         return;
     }
+    restore_cf();
     let config = load_config();
     let mut initial = ui_settings(&config);
     // The installer can set Run before the first configuration exists. Reflect
@@ -1172,6 +1263,19 @@ fn main() {
     let worker_status = Arc::clone(&status);
     let worker_generation = Arc::clone(&generation);
     let worker_gate = Arc::clone(&gate);
+    // Keep the Win32 mutex on this thread across worker use and route cleanup.
+    let route_access = RouteAccess::NeedsAdmin.refresh();
+    let (route_access, _route_owner) = if route_access == RouteAccess::NeedsAdmin
+        && unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0
+    {
+        match RouteOwner::try_acquire() {
+            Ok(Some(owner)) => (RouteAccess::Owner, Some(owner)),
+            Ok(None) => (RouteAccess::InUse, None),
+            Err(_) => (RouteAccess::Unavailable, None),
+        }
+    } else {
+        (route_access, None)
+    };
     let routing = Arc::new(Mutex::new(Some(RoutePreference::default())));
     let worker_routing = Arc::clone(&routing);
     let worker_diagnostics = diagnostics.clone();
@@ -1184,6 +1288,7 @@ fn main() {
             worker_gate,
             worker_routing,
             worker_diagnostics,
+            route_access,
         )
     });
     let adapters = Box::new(|| {
@@ -1254,10 +1359,13 @@ fn main() {
         },
         route_elevation::request,
     );
+    restore_cf();
     // Restore temporary routing as the UI exits, even when a portal GET is
     // still waiting on the worker. Taking the state prevents any later writes.
     let preference = routing.lock().unwrap_or_else(|err| err.into_inner()).take();
-    if let Some(mut preference) = preference {
-        let _ = preference.update(None);
+    if route_access == RouteAccess::Owner {
+        if let Some(mut preference) = preference {
+            let _ = preference.update(None);
+        }
     }
 }

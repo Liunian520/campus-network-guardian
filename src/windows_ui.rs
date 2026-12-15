@@ -643,10 +643,7 @@ pub struct UpdateInfo {
 }
 
 #[cfg(windows)]
-const APPLICATION_VERSION: &str = match option_env!("CARGO_PKG_VERSION") {
-    Some(version) => version,
-    None => "0.7.4",
-};
+const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct UiUpdates {
     pub request: Box<dyn Fn()>,
@@ -739,11 +736,24 @@ fn adapter_options(
 #[derive(Clone, Debug)]
 pub enum Event {
     CheckNow,
-    SettingsSaved(Settings, std::sync::mpsc::Sender<Result<bool, String>>),
+    SettingsSaved(Settings, std::sync::mpsc::Sender<Result<RouteSave, String>>),
     SettingsFailed,
     CredentialsDeleted,
     NetworkChanged(u64),
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteSave {
+    Unchanged,
+    Authorize,
+    ResetEnrollment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteAuthorization {
+    NextSignIn,
+    LegacyRestart,
 }
 
 fn notify_network_change(
@@ -777,8 +787,8 @@ mod win {
         adapter_options, autostart_value_matches, connection_heading, copy_utf16,
         matches_terminated_username, notify_network_change, notify_quit, overview_network_text,
         scale_for_dpi, settings_allowed, settings_failure_message, settings_transaction,
-        should_notify, Adapter, Event, PanelWidth, Settings, UiAnalytics, UiDiagnostics, UiUpdates,
-        UpdateState,
+        should_notify, Adapter, Event, PanelWidth, RouteAuthorization, RouteSave, Settings,
+        UiAnalytics, UiDiagnostics, UiUpdates, UpdateState,
     };
     use super::{tray_action, TrayAction, TRAY_ICON_ID, WM_LBUTTONDBLCLK};
     use crate::recovery::{Action, Notice};
@@ -886,12 +896,23 @@ mod win {
     const C_UPDATE: usize = 305;
     const C_PAGE_SCROLL: usize = 306;
     const C_NAV_DIAGNOSTICS: usize = 307;
+    const C_NAV_CF: usize = 308;
+    const C_CF_TITLE: usize = 152;
+    const C_CF_SUBTITLE: usize = 153;
+    const C_CF_LABEL: usize = 154;
+    const C_CF_STATE: usize = 155;
+    const C_CF_STATS: usize = 156;
+    const C_CF_SCOPE: usize = 157;
+    const C_CF_HELP: usize = 158;
+    const C_CF_NOTE: usize = 159;
+    const PAGE_CF: u8 = 4;
     const PAGE_OVERVIEW: u8 = 1;
     const PAGE_SETTINGS: u8 = 2;
     const PAGE_DIAGNOSTICS: u8 = 3;
-    const PAGE_NAVIGATION: [(u8, usize, &str); 3] = [
+    const PAGE_NAVIGATION: [(u8, usize, &str); 4] = [
         (PAGE_OVERVIEW, C_NAV_OVERVIEW, "连接概览"),
         (PAGE_DIAGNOSTICS, C_NAV_DIAGNOSTICS, "连接诊断"),
+        (PAGE_CF, C_NAV_CF, "CDN 优选"),
         (PAGE_SETTINGS, C_NAV_SETTINGS, "认证设置"),
     ];
     const M_CHECK: usize = 201;
@@ -899,6 +920,7 @@ mod win {
     const M_OPEN: usize = 203;
     const M_QUIT: usize = 204;
     const M_TRAY_PANEL: usize = 205;
+    const M_CF: usize = 208;
     const M_ANALYTICS: usize = 206;
     const M_CHECK_EXTERNAL: usize = 207;
     const BM_GETCHECK: u32 = 0xf0;
@@ -1604,7 +1626,7 @@ mod win {
             }
         }
     }
-    type RouteElevationResult = Result<(), &'static str>;
+    type RouteElevationResult = Result<RouteAuthorization, &'static str>;
 
     struct App {
         settings: RefCell<Settings>,
@@ -1883,18 +1905,24 @@ mod win {
             null(),
         );
         if child != 0 {
-            let font = if matches!(id, C_TITLE | C_SETTINGS_TITLE | C_DIAGNOSTICS_TITLE) {
+            let font = if matches!(
+                id,
+                C_TITLE | C_SETTINGS_TITLE | C_DIAGNOSTICS_TITLE | C_CF_TITLE
+            ) {
                 TITLE_FONT
-            } else if id == C_STATUS_HEAD {
+            } else if matches!(id, C_STATUS_HEAD | C_CF_STATE) {
                 HERO_FONT
             } else if matches!(
                 id,
-                C_SECTION | C_FORM_NETWORK | C_FORM_ACCOUNT | C_FORM_AUTOMATION
+                C_SECTION | C_CF_SCOPE | C_FORM_NETWORK | C_FORM_ACCOUNT | C_FORM_AUTOMATION
             ) {
                 SECTION_FONT
             } else if matches!(
                 id,
-                C_SUBTITLE
+                C_CF_LABEL
+                    | C_CF_SUBTITLE
+                    | C_CF_NOTE
+                    | C_SUBTITLE
                     | C_HINT_NETWORK
                     | C_HINT_PASSWORD
                     | C_FOOTER
@@ -2474,6 +2502,7 @@ mod win {
             PAGE_SETTINGS => {
                 ANALYTICS_TOP + analytics_card_height() + 24 + settings_analytics_shift()
             }
+            PAGE_CF => 536,
             PAGE_DIAGNOSTICS => DIAGNOSTICS_TOP + DIAGNOSTICS_HEIGHT + 24,
             _ if viewport_height(h) < COMPACT_OVERVIEW_HEIGHT => {
                 OVERVIEW_HEIGHT - COMPACT_OVERVIEW_SHIFT
@@ -2487,7 +2516,7 @@ mod win {
     unsafe fn settings_analytics_shift() -> i32 {
         form_feedback_shift(ANALYTICS_TOP) + preceding_form_expansion(ANALYTICS_TOP)
     }
-    const SIDEBAR_CARD_MIN_HEIGHT: i32 = 400;
+    const SIDEBAR_CARD_MIN_HEIGHT: i32 = 448;
     fn active_navigation_id(page: u8) -> usize {
         PAGE_NAVIGATION
             .iter()
@@ -2499,7 +2528,7 @@ mod win {
         let compact_overview = viewport_height < COMPACT_OVERVIEW_HEIGHT;
         let history_open = app().is_some_and(|app| app.history_open.get());
         let compact_sidebar = viewport_height < 356;
-        let navigation_bottom = if compact_sidebar { 192 } else { 240 };
+        let navigation_bottom = if compact_sidebar { 228 } else { 288 };
         let footer_space = viewport_height - navigation_bottom - 8;
         let footer_visible = footer_space >= 52;
         let split_footer = footer_space < 108;
@@ -2547,7 +2576,8 @@ mod win {
                 let (x, y, width, height) = match id {
                     C_NAV_OVERVIEW if compact_sidebar => (item.x, 88, item.w, 32),
                     C_NAV_DIAGNOSTICS if compact_sidebar => (item.x, 124, item.w, 32),
-                    C_NAV_SETTINGS if compact_sidebar => (item.x, 160, item.w, 32),
+                    C_NAV_CF if compact_sidebar => (item.x, 160, item.w, 32),
+                    C_NAV_SETTINGS if compact_sidebar => (item.x, 196, item.w, 32),
                     C_AUTHOR if split_footer => (12, footer_top, 68, 24),
                     C_UPDATE if split_footer => (84, footer_top, 72, 24),
                     C_ABOUT if split_footer => (12, footer_top + 26, 144, 24),
@@ -2645,6 +2675,7 @@ mod win {
                 }
                 update_diagnostics_layout(h);
             }
+            PAGE_CF => refresh_cf(h),
             _ => update_overview(h),
         }
         scroll_to(h, 0);
@@ -2654,6 +2685,7 @@ mod win {
             let first_action = match page {
                 PAGE_SETTINGS => C_ADAPTER,
                 PAGE_DIAGNOSTICS => M_CHECK_EXTERNAL,
+                PAGE_CF => M_CF,
                 _ => M_CHECK,
             };
             SetFocus(GetDlgItem(h, first_action as i32));
@@ -3049,7 +3081,7 @@ mod win {
         }
     }
 
-    unsafe fn begin_route_elevation(h: Handle, app: &App) -> RouteElevationResult {
+    unsafe fn begin_route_elevation(h: Handle, app: &App) -> Result<(), &'static str> {
         if (app.update.status)() == UpdateState::Installing {
             return Err("正在安装更新，请在更新完成后重新保存设置。");
         }
@@ -3081,9 +3113,14 @@ mod win {
             result
         };
         match result {
-            Ok(()) => {
+            Ok(RouteAuthorization::LegacyRestart) => {
                 DestroyWindow(h);
                 true
+            }
+            Ok(RouteAuthorization::NextSignIn) => {
+                set_save_controls_enabled(h, true);
+                show_save_notice(h, "设置已保存。登录选路已登记，下次登录 Windows 后生效。");
+                false
             }
             Err(reason) => {
                 set_save_controls_enabled(h, true);
@@ -3216,20 +3253,20 @@ mod win {
                 },
             );
             match result {
-                Ok(request_elevation) => {
+                Ok(route_save) => {
                     SetWindowTextW(GetDlgItem(h, C_PASS as i32), wide("").as_ptr());
                     form_feedback(h, "", 0);
                     *app.settings.borrow_mut() = settings;
-                    let notice = if request_elevation {
-                        match begin_route_elevation(h, app) {
+                    let notice = match route_save {
+                        RouteSave::Authorize => match begin_route_elevation(h, app) {
                             Ok(()) => {
                                 "设置已保存。请在 Windows 授权窗口中允许应用无线优先、有线兜底。"
                                     .into()
                             }
                             Err(reason) => unapplied_route_message(reason),
-                        }
-                    } else {
-                        "设置已保存。连接状态以最新检查结果为准。".into()
+                        },
+                        RouteSave::ResetEnrollment => "设置已保存。选路登记仍对应原线路。请先运行 campus-route-setup.exe --remove，再保存以登记新线路。".into(),
+                        RouteSave::Unchanged => "设置已保存。连接状态以最新检查结果为准。".into(),
                     };
                     show_save_notice(h, &notice);
                     show_page(h, PAGE_OVERVIEW);
@@ -3295,6 +3332,12 @@ mod win {
             AppendMenuW(m, 0, M_TRAY_PANEL, wide(&panel_label).as_ptr());
             AppendMenuW(m, 0, M_CHECK, wide("立即检查").as_ptr());
             AppendMenuW(m, 0, M_SETTINGS, wide("设置").as_ptr());
+            let cf_label = if crate::cf::enabled() {
+                format!("Cloudflare 动态优选 · 已接入 {} 次", crate::cf::count())
+            } else {
+                "Cloudflare 动态优选 · 已关闭".into()
+            };
+            AppendMenuW(m, 0, M_CF, wide(&cf_label).as_ptr());
             let analytics_label = if (app.analytics.enabled)() {
                 "匿名使用统计 · 已开启"
             } else {
@@ -3316,6 +3359,36 @@ mod win {
                 PostMessageW(h, WM_COMMAND, command as usize, 0);
             } else if app.tray_available.get() {
                 Shell_NotifyIconW(NIM_SETFOCUS, &mut *app.tray.borrow_mut());
+            }
+        }
+    }
+    unsafe fn refresh_cf(h: Handle) {
+        let enabled = crate::cf::enabled();
+        let stats = if enabled {
+            format!(
+                "已接入 {} 次    ·    最近建连 {}",
+                crate::cf::count(),
+                crate::cf::latency()
+            )
+        } else {
+            "开启后自动比较新连接的可用线路".to_owned()
+        };
+        for (id, label) in [
+            (C_CF_STATE, if enabled { "已开启" } else { "已关闭" }),
+            (C_CF_STATS, stats.as_str()),
+            (
+                M_CF,
+                if enabled {
+                    "关闭优选"
+                } else {
+                    "开启优选"
+                },
+            ),
+        ] {
+            if text(h, id) != label {
+                let control = GetDlgItem(h, id as i32);
+                SetWindowTextW(control, wide(label).as_ptr());
+                InvalidateRect(control, null(), 1);
             }
         }
     }
@@ -3626,7 +3699,13 @@ mod win {
         }
         if matches!(
             GetDlgCtrlID(focus) as usize,
-            C_NAV_OVERVIEW | C_NAV_DIAGNOSTICS | C_NAV_SETTINGS | C_AUTHOR | C_UPDATE | C_ABOUT
+            C_NAV_OVERVIEW
+                | C_NAV_DIAGNOSTICS
+                | C_NAV_CF
+                | C_NAV_SETTINGS
+                | C_AUTHOR
+                | C_UPDATE
+                | C_ABOUT
         ) {
             return;
         }
@@ -3811,6 +3890,21 @@ mod win {
             rounded(
                 dc,
                 &dip_rect(192, y, 544, network_height, true),
+                12,
+                theme::SURFACE,
+                theme::SURFACE_BORDER,
+            );
+        } else if ACTIVE_PAGE == PAGE_CF {
+            rounded(
+                dc,
+                &dip_rect(192, 96, 544, 144, true),
+                12,
+                theme::HERO,
+                theme::HERO,
+            );
+            rounded(
+                dc,
+                &dip_rect(192, 320, 544, 192, true),
                 12,
                 theme::SURFACE,
                 theme::SURFACE_BORDER,
@@ -4006,7 +4100,7 @@ mod win {
         let card = matches!(id, C_AUTHOR | C_UPDATE);
         let footer = card || id == C_ABOUT;
         let selected = id == active_navigation_id(ACTIVE_PAGE);
-        let primary = matches!(id, C_SAVE | M_CHECK);
+        let primary = matches!(id, C_SAVE | M_CHECK | M_CF);
         let tertiary = id == C_DELETE;
         let hover = HOVERED_BUTTON == item.item;
         let pressed = item.state & 1 != 0;
@@ -4147,6 +4241,25 @@ mod win {
                     icon_x + scale_for_dpi(13, UI_DPI),
                     icon_y + scale_for_dpi(5, UI_DPI),
                 );
+            } else if id == C_NAV_CF {
+                for x in [0, 7] {
+                    MoveToEx(
+                        item.dc,
+                        icon_x + scale_for_dpi(x, UI_DPI),
+                        icon_y + scale_for_dpi(2, UI_DPI),
+                        null_mut(),
+                    );
+                    LineTo(
+                        item.dc,
+                        icon_x + scale_for_dpi(x + 6, UI_DPI),
+                        icon_y + scale_for_dpi(8, UI_DPI),
+                    );
+                    LineTo(
+                        item.dc,
+                        icon_x + scale_for_dpi(x, UI_DPI),
+                        icon_y + scale_for_dpi(14, UI_DPI),
+                    );
+                }
             } else if id == C_NAV_DIAGNOSTICS {
                 MoveToEx(
                     item.dc,
@@ -4310,6 +4423,8 @@ mod win {
                         | C_DELETE
                         | C_NAV_OVERVIEW
                         | C_NAV_DIAGNOSTICS
+                        | C_NAV_CF
+                        | M_CF
                         | C_NAV_SETTINGS
                         | C_AUTHOR
                         | C_UPDATE
@@ -4329,10 +4444,20 @@ mod win {
             }
             WM_CTLCOLORSTATIC if !HIGH_CONTRAST => {
                 let id = GetDlgCtrlID(l as Handle) as usize;
-                let hero = matches!(id, C_STATUS | C_STATUS_LABEL | C_STATUS_HEAD);
+                let hero = matches!(
+                    id,
+                    C_CF_LABEL
+                        | C_CF_STATE
+                        | C_CF_STATS
+                        | C_STATUS
+                        | C_STATUS_LABEL
+                        | C_STATUS_HEAD
+                );
                 let muted = matches!(
                     id,
-                    C_SUBTITLE
+                    C_CF_SUBTITLE
+                        | C_CF_NOTE
+                        | C_SUBTITLE
                         | C_HINT_NETWORK
                         | C_HINT_PASSWORD
                         | C_FOOTER
@@ -4351,6 +4476,8 @@ mod win {
                     C_TITLE
                         | C_SUBTITLE
                         | C_SETTINGS_TITLE
+                        | C_CF_TITLE
+                        | C_CF_SUBTITLE
                         | C_DIAGNOSTICS_TITLE
                         | C_FORM_SUBTITLE
                         | C_FOOTER
@@ -4362,7 +4489,7 @@ mod win {
                     if id == C_FORM_FEEDBACK && FORM_ERROR_FIELD != 0 {
                         theme::DANGER_TEXT
                     } else if hero {
-                        if id == C_STATUS_HEAD {
+                        if matches!(id, C_STATUS_HEAD | C_CF_STATE) {
                             theme::TEXT_ON_HERO
                         } else {
                             theme::TEXT_HERO_SECONDARY
@@ -4428,6 +4555,9 @@ mod win {
                         return 0;
                     }
                     refresh_status();
+                    if ACTIVE_PAGE == PAGE_CF && IsWindowVisible(h) != 0 {
+                        refresh_cf(h);
+                    }
                     refresh_update_card(h);
                     if ACTIVE_PAGE == PAGE_DIAGNOSTICS && IsWindowVisible(h) != 0 {
                         if let Some(app) = app() {
@@ -4502,6 +4632,7 @@ mod win {
                     C_NAV_OVERVIEW => show_page(h, PAGE_OVERVIEW),
                     C_NAV_DIAGNOSTICS => show_page(h, PAGE_DIAGNOSTICS),
                     M_TRAY_PANEL => open_panel(h, PAGE_OVERVIEW),
+                    C_NAV_CF => show_page(h, PAGE_CF),
                     C_NAV_SETTINGS => show_page(h, PAGE_SETTINGS),
                     C_AUTHOR => {
                         if ShellExecuteW(
@@ -4589,6 +4720,19 @@ mod win {
                     }
                     M_SETTINGS => {
                         open_panel(h, PAGE_SETTINGS);
+                    }
+                    M_CF if notification == 0 => {
+                        if crate::cf::enabled() || MessageBoxW(
+                            h,
+                            wide("本次运行期间，将临时使用本机代理脚本并暂停自动检测代理。遵循系统代理的应用会通过本机 DNS 识别 Cloudflare，并对 HTTPS 新连接并行测速。不会解密内容。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
+                            wide("Cloudflare 动态优选").as_ptr(),
+                            0x124,
+                        ) == 6 {
+                            if let Err(e) = crate::cf::toggle() {
+                                alert(h, &e);
+                            }
+                        }
+                        refresh_cf(h);
                     }
                     M_ANALYTICS => {
                         open_panel(h, PAGE_SETTINGS);
@@ -4856,6 +5000,30 @@ mod win {
                 176,
                 40,
                 M_OPEN,
+            );
+            BUILD_PAGE = PAGE_CF;
+            for (id, caption,x,y,width,height) in [
+                (C_CF_TITLE,"Cloudflare 动态优选",192,24,544,32),
+                (C_CF_SUBTITLE,"根据建连速度和近期稳定性，为新连接选择线路",192,60,544,24),
+                (C_CF_LABEL,"本次运行",216,116,496,20),
+                (C_CF_STATE,"已关闭",216,142,496,36),
+                (C_CF_STATS,"",216,192,496,32),
+                (C_CF_SCOPE,"适用范围",216,340,496,24),
+                (C_CF_HELP,"使用系统代理的应用访问 Cloudflare 网站时，最多同时尝试 4 个地址。已有连接保持原线路。",216,378,496,60),
+                (C_CF_NOTE,"仅处理 443 端口的 HTTPS 和 WSS 流量，不解密内容。\r\n关闭优选或退出程序后恢复代理设置。",216,444,496,60),
+            ] {
+                control(h,"STATIC",caption,0,x,y,width,height,id);
+            }
+            control(
+                h,
+                "BUTTON",
+                "开启优选",
+                WS_TABSTOP | button_style,
+                192,
+                256,
+                144,
+                40,
+                M_CF,
             );
             BUILD_PAGE = PAGE_DIAGNOSTICS;
             control(

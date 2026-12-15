@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Build and capture an isolated native UI with fake data, without running the worker.
 .DESCRIPTION
@@ -12,7 +12,7 @@ than the desktop so other applications and real account data are excluded.
 The matching preview PID is always closed, including on screenshot failure.
 #>
 param(
-    [ValidateSet('overview', 'diagnostics', 'settings', 'all')]
+    [ValidateSet('overview', 'diagnostics', 'cf', 'settings', 'all')]
     [string]$Page = 'all',
     [ValidateSet(96, 120, 144, 192)]
     [int]$Dpi = 96,
@@ -66,6 +66,12 @@ $recoverySource = (Join-Path $workspace 'src\recovery.rs').Replace('\', '/')
 $previewText = @'
 #![windows_subsystem = "windows"]
 #![allow(dead_code, unused_imports)]
+mod cf {
+    pub fn enabled()->bool { false }
+    pub fn count()->usize { 0 }
+    pub fn latency()->String { String::new() }
+    pub fn toggle()->Result<(),String> { Ok(()) }
+}
 #[path = "__UI_SOURCE__"] mod windows_ui;
 #[path = "__RECOVERY_SOURCE__"] mod recovery;
 use std::sync::{atomic::AtomicU64, mpsc, Arc, Mutex};
@@ -105,14 +111,14 @@ fn record_save_fixture(fixture: &Path, event: &str) {
         let _ = writeln!(log, "{event}");
     }
 }
-fn request_preview_elevation(_: isize) -> Result<(), &'static str> {
+fn request_preview_elevation(_: isize) -> Result<windows_ui::RouteAuthorization, &'static str> {
     let fixture = save_fixture().ok_or("隔离预览未配置授权响应。")?;
     record_save_fixture(&fixture, "request");
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         match std::fs::read_to_string(fixture.join("authorization.txt")).as_deref().map(str::trim) {
             Ok("declined") => return Err("已取消 Windows 授权。"),
-            Ok("accepted") => return Ok(()),
+            Ok("accepted") => return Ok(windows_ui::RouteAuthorization::NextSignIn),
             _ => std::thread::sleep(Duration::from_millis(35)),
         }
     }
@@ -139,10 +145,10 @@ fn main() {
                             Err("隔离预览：保存失败。".to_string())
                         } else if settings.secondary_adapter_id.is_empty() {
                             record_save_fixture(&fixture, "saved-single");
-                            Ok(false)
+                            Ok(windows_ui::RouteSave::Unchanged)
                         } else {
                             record_save_fixture(&fixture, "saved-dual");
-                            Ok(true)
+                            Ok(windows_ui::RouteSave::Authorize)
                         };
                         let _ = response.send(status);
                     }
@@ -409,7 +415,7 @@ public static class GuardianPreviewNative {
 '@
 }
 
-$pageNavigation = [ordered]@{overview = 301; diagnostics = 307; settings = 302}
+$pageNavigation = [ordered]@{overview = 301; diagnostics = 307; cf = 308; settings = 302}
 
 function Test-PreviewNavigation([IntPtr]$Window) {
     $report = [Collections.Generic.List[string]]::new()
@@ -423,13 +429,14 @@ function Test-PreviewNavigation([IntPtr]$Window) {
         $content = switch ($navigationPage) {
             'overview' { 110,201,203 }
             'diagnostics' { 207,142,143 }
+            'cf' { 208 }
             'settings' { 101,135,102,103,104,105,106,107,138 }
         }
         $shown = @(303,304,305,306,148,151 | Where-Object {
             [GuardianPreviewNative]::IsWindowVisible([GuardianPreviewNative]::GetDlgItem($Window, $_))
         })
-        $allowed = @(301,307,302) + $content + $shown
-        for ($tab = 0; $tab -lt ($allowed.Count + 2); $tab++) {
+        $allowed = @(301,307,308,302) + $content + $shown
+        for ($tab = 0; $tab -lt ($allowed.Count + 4); $tab++) {
             $focus = [GuardianPreviewNative]::PreviewFocus($Window)
             if ($focus -eq [IntPtr]::Zero) { throw 'Preview does not expose background keyboard focus; no foreground activation was attempted.' }
             $id = [GuardianPreviewNative]::GetDlgCtrlID($focus)
@@ -446,8 +453,8 @@ function Test-PreviewNavigation([IntPtr]$Window) {
             throw "Tab did not reach all controls on $navigationPage; missing: $($missing -join ', '). Observed: $($ids -join ', ')."
         }
         $overviewPosition = $ids.IndexOf(301)
-        if (($ids[($overviewPosition + 1)] -ne 307) -or ($ids[($overviewPosition + 2)] -ne 302)) {
-            throw "Sidebar Tab order should be Overview, Connection Diagnostics, Settings. Observed: $($ids -join ', ')."
+        if (($ids[($overviewPosition + 1)] -ne 307) -or ($ids[($overviewPosition + 2)] -ne 308) -or ($ids[($overviewPosition + 3)] -ne 302)) {
+            throw "Sidebar Tab order should be Overview, Connection Diagnostics, CDN, Settings. Observed: $($ids -join ', ')."
         }
         $report.Add("$navigationPage Tab focus IDs: $($ids -join ', ')")
     }
@@ -1364,14 +1371,23 @@ function Test-PreviewRouteElevation([IntPtr]$Window, [string]$Fixture) {
     Set-Content -LiteralPath (Join-Path $Fixture 'authorization.txt') -Value 'waiting'
     Submit-Save 2
     Set-Content -LiteralPath (Join-Path $Fixture 'authorization.txt') -Value 'accepted'
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        if ((Read-PreviewControl $Window 121) -match '下次登录 Windows 后生效') { break }
+        Start-Sleep -Milliseconds 90
+    }
+    if ($previewProcess.HasExited -or (Read-PreviewControl $Window 121) -notmatch '下次登录 Windows 后生效' -or
+        -not [GuardianPreviewNative]::IsWindowEnabled($save)) {
+        throw 'Accepted registration did not preserve the running app and report deferred activation.'
+    }
+    [GuardianPreviewNative]::SendMessage($Window, 0x111, [IntPtr]204, [IntPtr]::Zero) | Out-Null
     if (-not $previewProcess.WaitForExit(3000) -or $previewProcess.ExitCode -ne 0) {
-        throw 'Accepted authorization did not gracefully exit the preview instance.'
+        throw 'The preview did not exit after a separate quit command.'
     }
     $acceptedEvents = @(Get-Content -LiteralPath $tracePath)
     if (($acceptedEvents -join ',') -ne 'save-failed,saved-single,saved-dual,request,saved-dual,request,quit') {
         throw "Save, authorization, and quit occurred out of order: $($acceptedEvents -join ',')"
     }
-    'Route authorization fixture passed failed save, normal save, delayed and duplicate requests, denial, and accepted handoff.'
+    'Route authorization fixture passed failed save, normal save, delayed and duplicate requests, denial, and next-logon registration without restarting.'
 }
 
 $previewProcess = $null

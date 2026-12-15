@@ -179,7 +179,6 @@ jobs:
           retention-days: 14
           compression-level: 0
           path: |
-            dist/campus-network-guardian-${{ steps.version.outputs.version }}-windows-x64-setup.exe
             dist/campus-network-guardian-${{ steps.version.outputs.version }}-windows-x64-setup.zip
             dist/campus-network-guardian-${{ steps.version.outputs.version }}-windows-x64-portable.zip
             dist/SHA256SUMS.txt
@@ -223,7 +222,6 @@ jobs:
         run: |
           $assetPrefix = "campus-network-guardian-${env:RELEASE_VERSION}-windows-x64"
           $releaseAssets = @(
-            (Get-Item -LiteralPath "release-assets/$assetPrefix-setup.exe").FullName,
             (Get-Item -LiteralPath "release-assets/$assetPrefix-setup.zip").FullName,
             (Get-Item -LiteralPath "release-assets/$assetPrefix-portable.zip").FullName,
             (Get-Item -LiteralPath 'release-assets/SHA256SUMS.txt').FullName

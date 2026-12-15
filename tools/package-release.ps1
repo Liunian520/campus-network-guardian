@@ -32,6 +32,7 @@ $instructions = @"
 2. 安装使用当前 Windows 用户权限，可选择登录 Windows 后自动启动。
 3. 首次运行时选择校园网络，并在应用中完成认证设置。关闭主窗口后，程序继续在托盘守护。
 4. 已安装旧版时，安装程序会沿用已有配置。
+5. 同时保存 WHUT-ISP 和以太网后，可授权一次启用动态选路。已有登记可继续使用，首次登记将在下次登录 Windows 后生效。
 
 项目主页 https://github.com/Liunian520/campus-network-guardian
 "@
