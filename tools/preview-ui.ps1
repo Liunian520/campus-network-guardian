@@ -68,6 +68,8 @@ $previewText = @'
 #![allow(dead_code, unused_imports)]
 mod cf {
     pub fn enabled()->bool { false }
+    pub fn mode()->String { "已关闭".into() }
+    pub fn poll()->Result<(),String> { Ok(()) }
     pub fn count()->usize { 0 }
     pub fn latency()->String { String::new() }
     pub fn toggle()->Result<(),String> { Ok(()) }

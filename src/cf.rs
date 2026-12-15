@@ -11,7 +11,7 @@ use std::{
 };
 
 mod system;
-pub use system::{count, enabled, latency, restore, toggle};
+pub use system::{count, enabled, latency, mode, poll, restore, toggle};
 
 // https://www.cloudflare.com/ips-v4 and /ips-v6. Keep PAC and tunnel checks in sync.
 const RANGES: &str = "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22
@@ -35,7 +35,88 @@ fn cloudflare(ip: IpAddr) -> bool {
     })
 }
 
-fn pac(port: u16) -> String {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Upstream {
+    addr: SocketAddr,
+    bypass: Vec<String>,
+}
+
+impl Upstream {
+    fn parse(server: &str, exceptions: &str) -> Result<Self, String> {
+        let addr = server
+            .parse::<SocketAddr>()
+            .map_err(|_| "共存模式需要单个本机 HTTP 代理，例如 127.0.0.1:10808。")?;
+        if addr.ip() != std::net::Ipv4Addr::LOCALHOST || addr.port() == 0 {
+            return Err("仅支持 127.0.0.1 上的本机 HTTP 代理。".into());
+        }
+        let mut bypass = Vec::new();
+        for item in exceptions
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !item.eq_ignore_ascii_case("<local>")
+                && !item
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".*-_".contains(&b))
+            {
+                return Err("存在无法安全转换的代理例外规则，已保留原设置。".into());
+            }
+            bypass.push(item.to_ascii_lowercase());
+        }
+        Ok(Self { addr, bypass })
+    }
+
+    // Establish the entire upstream tunnel before acknowledging CONNECT locally.
+    // Never replay application data or forward the browser's proxy headers.
+    fn connect(&self, host: &str) -> io::Result<TcpStream> {
+        let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            stream,
+            "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"
+        )?;
+        let mut reader = BufReader::new(&mut stream);
+        let header = read_header(&mut reader)?;
+        if (header.starts_with(b"HTTP/1.1 200 ") || header.starts_with(b"HTTP/1.0 200 "))
+            && reader.buffer().is_empty()
+        {
+            stream.set_read_timeout(None)?;
+            stream.set_write_timeout(None)?;
+            return Ok(stream);
+        }
+        Err(io::Error::other("upstream CONNECT rejected"))
+    }
+}
+
+fn read_header(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut header = Vec::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut used = 0;
+        for b in chunk {
+            header.push(*b);
+            used += 1;
+            if header.len() > 16384 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if header.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        reader.consume(used);
+        if header.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(header)
+}
+
+fn pac(port: u16, upstream: Option<&Upstream>) -> String {
     let checks = ranges()
         .filter_map(|(ip, n)| match ip {
             IpAddr::V4(ip) => Some(format!(
@@ -46,20 +127,42 @@ fn pac(port: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join(" || ");
+    let mut bypass = String::new();
+    let default = if let Some(proxy) = upstream {
+        for rule in &proxy.bypass {
+            if rule == "<local>" {
+                bypass.push_str("if (isPlainHostName(host)) return 'DIRECT';\n");
+            } else {
+                bypass.push_str(&format!(
+                    "if (shExpMatch(host,'{rule}')) return 'DIRECT';\n"
+                ));
+            }
+        }
+        format!("PROXY {}", proxy.addr)
+    } else {
+        "DIRECT".into()
+    };
     format!(
         r#"function FindProxyForURL(url, host) {{
- if (!/^(https|wss):\/\/[^\/]+(:443)?(\/|$)/i.test(url) || /:\d+$/.test(host) || isPlainHostName(host) || /^[0-9.]+$/.test(host) || /\.local$/i.test(host)) return "DIRECT";
+ host=host.toLowerCase();
+ if (host=="localhost" || host=="::1" || host=="[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host)) return "DIRECT";
+ {bypass}
+ var standard="{default}";
+ if (!/^(https|wss):\/\//i.test(url) || isPlainHostName(host) || /^[0-9.]+$/.test(host) || /\.local$/i.test(host)) return standard;
  var authority=url.split('/')[2];
- if (authority.indexOf(':')>=0 && !/:443$/.test(authority)) return "DIRECT";
+ if (authority.indexOf(':')>=0 && !/:443$/.test(authority)) return standard;
  var ip=dnsResolve(host);
- if (ip && ({checks})) return "PROXY 127.0.0.1:{port}; DIRECT";
- return "DIRECT";
+ if (ip && ({checks})) return "PROXY 127.0.0.1:{port}; {default}";
+ return standard;
 }}"#
     )
 }
 
 #[derive(Default)]
 struct Service {
+    url: String,
+    upstream: Option<Upstream>,
+    fallback: AtomicUsize,
     wake: std::sync::OnceLock<SocketAddr>,
     stop: AtomicBool,
     active: AtomicUsize,
@@ -132,28 +235,7 @@ impl Service {
         client.set_read_timeout(Some(Duration::from_secs(5)))?;
         client.set_write_timeout(Some(Duration::from_secs(10)))?;
         let mut reader = BufReader::new(&mut client);
-        let mut header = Vec::new();
-        loop {
-            let chunk = reader.fill_buf()?;
-            if chunk.is_empty() {
-                return Ok(());
-            }
-            let mut used = 0;
-            for b in chunk {
-                header.push(*b);
-                used += 1;
-                if header.len() > 16384 {
-                    return Ok(());
-                }
-                if header.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-            }
-            reader.consume(used);
-            if header.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
+        let header = read_header(&mut reader)?;
         let buffered = reader.buffer().to_vec();
         let request = String::from_utf8_lossy(&header);
         let line = request.lines().next().unwrap_or_default();
@@ -164,7 +246,7 @@ impl Service {
             return client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         };
         let mut addresses = Vec::new();
-        for addr in (host, 443).to_socket_addrs()? {
+        for addr in (host, 443).to_socket_addrs().into_iter().flatten() {
             if cloudflare(addr.ip()) && !addresses.contains(&addr) {
                 addresses.push(addr);
             }
@@ -172,7 +254,15 @@ impl Service {
                 break;
             }
         }
-        let mut remote = self.race(addresses)?;
+        let (mut remote, direct) = match self.race(addresses) {
+            Ok(stream) => (stream, true),
+            Err(error) => {
+                let Some(upstream) = &self.upstream else {
+                    return Err(error);
+                };
+                (upstream.connect(host)?, false)
+            }
+        };
         if self.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -181,7 +271,11 @@ impl Service {
         client.set_nodelay(true)?;
         remote.set_nodelay(true)?;
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        self.tunnels.fetch_add(1, Ordering::Relaxed);
+        if direct {
+            self.tunnels.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.fallback.fetch_add(1, Ordering::Relaxed);
+        }
         remote.write_all(&buffered)?;
         relay(client, remote)
     }
@@ -195,7 +289,7 @@ impl Service {
 
     fn listen(self: &Arc<Self>, listener: TcpListener, path: String) -> io::Result<()> {
         let _ = self.wake.set(listener.local_addr()?);
-        let script = Arc::new(pac(listener.local_addr()?.port()));
+        let script = Arc::new(pac(listener.local_addr()?.port(), self.upstream.as_ref()));
         let path = Arc::new(path);
         let svc = self.clone();
         thread::Builder::new().spawn(move || {
@@ -359,9 +453,22 @@ mod tests {
     #[test]
     #[ignore = "requires public network access"]
     fn live_pac() {
+        check_pac(None);
+        check_pac(Some(
+            Upstream::parse("127.0.0.1:10808", "<local>;192.168.*;*.internal").unwrap(),
+        ));
+    }
+    fn check_pac(upstream: Option<Upstream>) {
         use std::ptr::null;
         use windows_sys::Win32::{Foundation::GlobalFree, Networking::WinHttp::*};
-        let (svc, addr) = start();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy = upstream.as_ref().map(|u| u.addr.to_string());
+        let svc = Arc::new(Service {
+            upstream,
+            ..Service::default()
+        });
+        svc.listen(listener, "/test.pac".into()).unwrap();
         let script: Vec<_> = format!("http://{addr}/test.pac")
             .encode_utf16()
             .chain([0])
@@ -372,9 +479,16 @@ mod tests {
             for (url, expected) in [
                 (
                     "https://www.cloudflare.com/",
-                    WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                    Some(
+                        proxy
+                            .as_ref()
+                            .map_or_else(|| addr.to_string(), |p| format!("{addr};{p}")),
+                    ),
                 ),
-                ("http://example.com/", WINHTTP_ACCESS_TYPE_NO_PROXY),
+                ("http://example.com/", proxy.clone()),
+                ("https://example.com:8443/", proxy.clone()),
+                ("https://192.168.0.1/", None),
+                ("https://printer/", None),
             ] {
                 let url: Vec<_> = url.encode_utf16().chain([0]).collect();
                 let mut options: WINHTTP_AUTOPROXY_OPTIONS = std::mem::zeroed();
@@ -387,9 +501,21 @@ mod tests {
                     "{}",
                     io::Error::last_os_error()
                 );
+                let actual = if info.lpszProxy.is_null() {
+                    None
+                } else {
+                    let mut len = 0;
+                    while *info.lpszProxy.add(len) != 0 {
+                        len += 1;
+                    }
+                    Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                        info.lpszProxy,
+                        len,
+                    )))
+                };
                 GlobalFree(info.lpszProxy.cast());
                 GlobalFree(info.lpszProxyBypass.cast());
-                assert_eq!(info.dwAccessType, expected);
+                assert_eq!(actual, expected);
             }
             WinHttpCloseHandle(session);
         }
@@ -399,6 +525,31 @@ mod tests {
     #[ignore = "requires public network access"]
     fn live_https() {
         let (svc, addr) = start();
+        fetch_https(addr);
+        svc.close();
+        assert_eq!(svc.tunnels.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[ignore = "requires an active Windows loopback HTTP proxy and public network access"]
+    fn live_fallback() {
+        let proxy = system::manual_proxy_for_test().expect("local proxy");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = Arc::new(Service {
+            upstream: Some(proxy),
+            ..Service::default()
+        });
+        // Exhaust direct dial slots deterministically, without changing Windows settings.
+        svc.pending.store(128, Ordering::Relaxed);
+        svc.listen(listener, "/test.pac".into()).unwrap();
+        fetch_https(addr);
+        svc.close();
+        assert_eq!(svc.tunnels.load(Ordering::Relaxed), 0);
+        assert_eq!(svc.fallback.load(Ordering::Relaxed), 1);
+    }
+
+    fn fetch_https(addr: SocketAddr) {
         let status = std::process::Command::new("curl.exe")
             .args([
                 "--proxy",
@@ -412,8 +563,54 @@ mod tests {
             ])
             .status()
             .unwrap();
-        svc.close();
         assert!(status.success());
-        assert_eq!(svc.tunnels.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn validate_upstream_and_exceptions() {
+        for addr in [
+            "10.0.0.1:123",
+            "127.0.0.1:0",
+            "socks=127.0.0.1:10808",
+            "127.0.0.1:80;host:89",
+        ] {
+            assert!(Upstream::parse(addr, "").is_err());
+        }
+        assert!(Upstream::parse("127.0.0.1:8080", "');bad").is_err());
+        let proxy = Upstream::parse("127.0.0.1:8080", "<local>;10.*;*.Example.COM").unwrap();
+        let script = pac(5555, Some(&proxy));
+        assert!(script.contains("127.0.0.1:5555; PROXY 127.0.0.1:8080"));
+        assert!(script.contains("*.example.com"));
+        assert!(!script.contains("; DIRECT"));
+    }
+
+    #[test]
+    fn fallback_preserves_domain_and_rejects_auth_challenge() {
+        for success in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let upstream = Upstream {
+                addr: listener.local_addr().unwrap(),
+                bypass: vec![],
+            };
+            let worker = thread::spawn(move || {
+                let (mut client, _) = listener.accept().unwrap();
+                let header = read_header(&mut BufReader::new(&mut client)).unwrap();
+                assert_eq!(
+                    header,
+                    b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n"
+                );
+                if success {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .unwrap();
+                } else {
+                    client
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .unwrap();
+                }
+            });
+            assert_eq!(upstream.connect("example.org").is_ok(), success);
+            worker.join().unwrap();
+        }
     }
 }

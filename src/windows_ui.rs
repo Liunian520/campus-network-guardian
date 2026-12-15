@@ -3364,6 +3364,7 @@ mod win {
     }
     unsafe fn refresh_cf(h: Handle) {
         let enabled = crate::cf::enabled();
+        let mode = crate::cf::mode();
         let stats = if enabled {
             format!(
                 "已接入 {} 次    ·    最近建连 {}",
@@ -3374,7 +3375,7 @@ mod win {
             "开启后自动比较新连接的可用线路".to_owned()
         };
         for (id, label) in [
-            (C_CF_STATE, if enabled { "已开启" } else { "已关闭" }),
+            (C_CF_STATE, mode.as_str()),
             (C_CF_STATS, stats.as_str()),
             (
                 M_CF,
@@ -4554,6 +4555,11 @@ mod win {
                     if app().is_some_and(|app| poll_route_elevation(h, app)) {
                         return 0;
                     }
+                    if let Err(error) = crate::cf::poll() {
+                        if !crate::cf::enabled() {
+                            alert(h, &error);
+                        }
+                    }
                     refresh_status();
                     if ACTIVE_PAGE == PAGE_CF && IsWindowVisible(h) != 0 {
                         refresh_cf(h);
@@ -4724,7 +4730,7 @@ mod win {
                     M_CF if notification == 0 => {
                         if crate::cf::enabled() || MessageBoxW(
                             h,
-                            wide("本次运行期间，将临时使用本机代理脚本并暂停自动检测代理。遵循系统代理的应用会通过本机 DNS 识别 Cloudflare，并对 HTTPS 新连接并行测速。不会解密内容。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
+                            wide("本次运行将启用临时代理脚本并暂停代理自动检测。使用本机 DNS 查询 HTTPS 域名，命中 Cloudflare 时优先直连，可能绕过原代理的分流和屏蔽规则。\n\n如有本机 HTTP 代理，直连建连失败时回退至该代理，其他网站沿用原代理和例外设置。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
                             wide("Cloudflare 动态优选").as_ptr(),
                             0x124,
                         ) == 6 {
@@ -5009,8 +5015,8 @@ mod win {
                 (C_CF_STATE,"已关闭",216,142,496,36),
                 (C_CF_STATS,"",216,192,496,32),
                 (C_CF_SCOPE,"适用范围",216,340,496,24),
-                (C_CF_HELP,"使用系统代理的应用访问 Cloudflare 网站时，最多同时尝试 4 个地址。已有连接保持原线路。",216,378,496,60),
-                (C_CF_NOTE,"仅处理 443 端口的 HTTPS 和 WSS 流量，不解密内容。\r\n关闭优选或退出程序后恢复代理设置。",216,444,496,60),
+                (C_CF_HELP,"使用系统代理的应用访问 Cloudflare 时，优先直连最多 4 个地址。建连失败时回退到原本机代理。",216,378,496,60),
+                (C_CF_NOTE,"支持本机 HTTP 代理共存，其他网站沿用原代理规则。\r\n关闭优选或退出程序后恢复代理设置。",216,444,496,60),
             ] {
                 control(h,"STATIC",caption,0,x,y,width,height,id);
             }
