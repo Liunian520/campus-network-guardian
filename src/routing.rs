@@ -7,6 +7,12 @@ pub struct RouteTarget {
     pub gateway: Ipv4Addr,
 }
 
+#[cfg(windows)]
+pub fn default_metric(target: RouteTarget) -> Option<u32> {
+    let route = windows::NativeRouteTable.find(target).ok()??;
+    effective_metric(route.metric, route.route.metric).ok()
+}
+
 #[derive(Default)]
 pub struct RoutePreference {
     #[cfg(any(windows, test))]

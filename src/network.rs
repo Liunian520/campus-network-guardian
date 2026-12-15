@@ -32,6 +32,12 @@ pub fn list_adapters() -> io::Result<Vec<Adapter>> {
     Ok(platform::scan_adapters(None)?.candidates)
 }
 
+/// Physical IPv4 exits and Wi-Fi flags, without querying SSIDs or authentication data.
+#[cfg(windows)]
+pub fn physical_exits() -> io::Result<Vec<(crate::routing::RouteTarget, bool)>> {
+    Ok(platform::scan(None, true)?.exits)
+}
+
 /// Connection details are refreshed every time; interface indices are not stable across boots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkConnection {
@@ -65,6 +71,8 @@ impl ConnectionState {
 
 #[derive(Default)]
 struct AdapterScan {
+    #[cfg(windows)]
+    exits: Vec<(crate::routing::RouteTarget, bool)>,
     candidates: Vec<Adapter>,
     selected_issue: Option<ConnectionState>,
 }
@@ -301,6 +309,12 @@ mod platform {
     }
 
     pub(super) fn scan_adapters(expected: Option<&NetworkIdentity>) -> io::Result<AdapterScan> {
+        scan(expected, false)
+    }
+    pub(super) fn scan(
+        expected: Option<&NetworkIdentity>,
+        exits_only: bool,
+    ) -> io::Result<AdapterScan> {
         unsafe {
             let mut size = 15_000u32;
             let mut result;
@@ -369,7 +383,7 @@ mod platform {
                     }
                     continue;
                 }
-                let ssid = if is_wifi {
+                let ssid = if is_wifi && !exits_only {
                     match wifi_ssid(&row.InterfaceGuid) {
                         Ok(ssid) => Some(ssid),
                         Err(issue) => {
@@ -405,6 +419,19 @@ mod platform {
                 let local = only_one(&locals);
                 let gateway = only_one(&gateway_addresses);
                 if let (Some(ipv4), Some(gateway)) = (local, gateway) {
+                    if exits_only {
+                        scan.exits.push((
+                            crate::routing::RouteTarget {
+                                connection: NetworkConnection {
+                                    ipv4,
+                                    interface_index: row.InterfaceIndex,
+                                },
+                                gateway,
+                            },
+                            is_wifi,
+                        ));
+                        continue;
+                    }
                     scan.candidates.push(Adapter {
                         name: wide(adapter.FriendlyName),
                         ipv4,

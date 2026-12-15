@@ -622,7 +622,7 @@ fn verify_login_location(location: &str, local: Ipv4Addr, id: &str) -> Result<()
 }
 
 #[cfg(windows)]
-fn bind_interface(socket: &Socket, index: u32) -> Result<(), PortalError> {
+pub fn bind_interface(socket: &Socket, index: u32) -> Result<(), PortalError> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET_ERROR,

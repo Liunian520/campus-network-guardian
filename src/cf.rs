@@ -12,6 +12,7 @@ use std::{
 
 mod dns;
 mod report;
+mod routes;
 mod system;
 use report::{Attempt, Baseline, Choice, Outcome, Results};
 pub use system::{count, enabled, poll, report, restore, toggle};
@@ -169,124 +170,15 @@ struct Service {
     dns: dns::Cache,
     fake: AtomicUsize,
     unresolved: AtomicUsize,
-    responses: Mutex<HashMap<IpAddr, (Instant, u64)>>,
+    planner: Mutex<routes::Planner>,
     results: Mutex<Results>,
     wake: std::sync::OnceLock<SocketAddr>,
     stop: AtomicBool,
     active: AtomicUsize,
     pending: AtomicUsize,
-
-    history: Mutex<HashMap<IpAddr, (Instant, u64)>>,
 }
 
 impl Service {
-    // Only penalize recent failures and jitter. A cold address gets an equal chance.
-    fn sample(&self, ip: IpAddr, ms: Option<u64>) -> u64 {
-        let mut history = self.history.lock().unwrap();
-        history.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(90));
-        if history.len() >= 512 {
-            history.clear();
-        }
-        let value = ms.unwrap_or(500);
-        let prev = history.get(&ip).map_or(value, |x| x.1);
-        history.insert(ip, (Instant::now(), (prev * 3 + value) / 4));
-        prev.saturating_sub(value).min(35) / 2
-    }
-
-    fn response(&self, ip: IpAddr, elapsed: Option<Duration>) {
-        let mut map = self.responses.lock().unwrap();
-        if map.len() >= 512 {
-            map.clear();
-        }
-        let sample = elapsed.map_or(2000, |d| d.as_millis().min(2000) as u64);
-        let prev = map
-            .get(&ip)
-            .filter(|(t, _)| t.elapsed() < Duration::from_secs(90))
-            .map_or(sample, |x| x.1);
-        map.insert(ip, (Instant::now(), (prev + sample) / 2));
-    }
-
-    fn delays(&self, addresses: &[SocketAddr]) -> HashMap<IpAddr, u64> {
-        let mut map = self.responses.lock().unwrap();
-        map.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(90));
-        let best = addresses
-            .iter()
-            .filter_map(|a| map.get(&a.ip()).map(|v| v.1))
-            .min()
-            .unwrap_or(0);
-        addresses
-            .iter()
-            .filter_map(|a| {
-                let ip = a.ip();
-                let measured = map.get(&ip)?.1;
-                let penalty = if measured >= 1500 {
-                    35
-                } else {
-                    (measured.saturating_sub(best) / 4).min(35)
-                };
-                Some((ip, penalty))
-            })
-            .collect()
-    }
-
-    fn race(
-        self: &Arc<Self>,
-        addresses: Vec<SocketAddr>,
-    ) -> io::Result<(TcpStream, Duration, Arc<Baseline>)> {
-        let baseline = Arc::new(Baseline::new(
-            addresses.first().ok_or(io::ErrorKind::NotConnected)?.ip(),
-        ));
-        let (tx, rx) = mpsc::channel();
-        let competing = addresses.len() > 1;
-        let delays = self.delays(&addresses);
-        for addr in addresses {
-            if self
-                .pending
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n < 128).then_some(n + 1)
-                })
-                .is_err()
-            {
-                break;
-            }
-            let extra = delays.get(&addr.ip()).copied().unwrap_or_default();
-            let tx = tx.clone();
-            let svc = self.clone();
-            let reference = baseline.clone();
-            if thread::Builder::new()
-                .spawn(move || {
-                    let start = Instant::now();
-                    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3));
-                    let elapsed = start.elapsed();
-                    if addr.ip() == reference.ip {
-                        // The first address can finish after the winning connection.
-                        // No additional probe or wait on the forwarding path.
-                        let _ = reference.elapsed.set(stream.is_ok().then_some(elapsed));
-                    }
-                    let penalty = extra
-                        + svc.sample(
-                            addr.ip(),
-                            stream.is_ok().then_some(elapsed.as_millis() as u64),
-                        );
-                    if let Ok(s) = stream {
-                        if competing && penalty > 0 {
-                            thread::sleep(Duration::from_millis(penalty));
-                        }
-                        let _ = tx.send((s, elapsed));
-                    }
-                    svc.pending.fetch_sub(1, Ordering::Relaxed);
-                })
-                .is_err()
-            {
-                self.pending.fetch_sub(1, Ordering::Relaxed);
-                break;
-            }
-        }
-        drop(tx);
-        let (stream, elapsed) = rx.recv().map_err(|_| io::ErrorKind::NotConnected)?;
-        Ok((stream, elapsed, baseline))
-    }
-
     fn serve(self: &Arc<Self>, mut client: TcpStream, path: &str, script: &str) -> io::Result<()> {
         client.set_read_timeout(Some(Duration::from_secs(5)))?;
         client.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -329,18 +221,26 @@ impl Service {
         let candidates = addresses.len();
         let mut attempt = (candidates > 0).then(|| Attempt::new(&self.results));
         let selected = if candidates > 0 {
-            self.race(addresses).ok()
+            self.race(addresses.clone()).ok()
         } else {
             None
         };
-        let (mut remote, measurement) = if let Some((socket, tcp, reference)) = selected {
-            (socket, Some((tcp, reference)))
+        let (mut remote, measurement) = if let Some(routes::Winner {
+            stream,
+            tcp,
+            path,
+            reference,
+            cached,
+            count,
+        }) = selected
+        {
+            (stream, Some((tcp, path, reference, cached, count)))
         } else {
             // A non-CF FakeIP is not a failed race. Preserve the domain for the
             // original proxy, or reconnect to the OS-resolved TUN address.
             let original = if let Some(proxy) = &self.upstream {
                 proxy.connect(&host)
-            } else if let Some(addr) = synthetic {
+            } else if let Some(addr) = synthetic.or_else(|| addresses.first().copied()) {
                 TcpStream::connect_timeout(&addr, Duration::from_secs(4))
             } else {
                 Err(io::ErrorKind::NotConnected.into())
@@ -355,7 +255,7 @@ impl Service {
         client.set_nodelay(true)?;
         remote.set_nodelay(true)?;
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        let Some((tcp, reference)) = measurement else {
+        let Some((tcp, path, reference, cached, count)) = measurement else {
             if let Some(a) = attempt.take() {
                 a.finish(Outcome::Fallback);
             }
@@ -383,12 +283,17 @@ impl Service {
         remote.set_read_timeout(Some(Duration::from_secs(15)))?;
         relay_observed(client, remote, |received| {
             let elapsed = started.elapsed();
-            self.response(ip, received.then_some(elapsed));
+            self.planner
+                .lock()
+                .unwrap()
+                .response(path, received.then_some(elapsed));
             if received {
                 if let Some(a) = attempt.take() {
                     a.finish(Outcome::Selected(Choice {
                         ip,
-                        candidates,
+                        candidates: count,
+                        route: path.route,
+                        cached,
                         tcp,
                         reference,
                         first: elapsed,
@@ -530,28 +435,6 @@ mod tests {
             assert!(target(line).is_none());
         }
     }
-    #[test]
-    fn response_delay_favors_faster_peer() {
-        let s = Service::default();
-        let a: SocketAddr = "104.16.1.1:443".parse().unwrap();
-        let b: SocketAddr = "104.16.1.2:443".parse().unwrap();
-        s.response(a.ip(), Some(Duration::from_millis(300)));
-        s.response(b.ip(), Some(Duration::from_millis(80)));
-        let delays = s.delays(&[a, b]);
-        assert_eq!(delays[&b.ip()], 0);
-        assert_eq!(delays[&a.ip()], 35);
-    }
-    #[test]
-    fn failure_penalty_decays() {
-        let svc = Service::default();
-        let ip = "104.16.1.1".parse().unwrap();
-        svc.sample(ip, None);
-        assert!(svc.sample(ip, Some(10)) > 0);
-        for _ in 0..30 {
-            svc.sample(ip, Some(10));
-        }
-        assert_eq!(svc.sample(ip, Some(10)), 0);
-    }
     fn start() -> (Arc<Service>, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -599,7 +482,10 @@ mod tests {
     fn race_and_relay() {
         let svc = Arc::new(Service::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (outgoing, _, _) = svc.race(vec![listener.local_addr().unwrap()]).unwrap();
+        let outgoing = svc
+            .race(vec![listener.local_addr().unwrap()])
+            .unwrap()
+            .stream;
         let peer = listener.accept().unwrap().0;
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let input = listener.accept().unwrap().0;

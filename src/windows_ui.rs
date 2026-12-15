@@ -4730,7 +4730,7 @@ mod win {
                     M_CF if notification == 0 => {
                         if crate::cf::enabled() || MessageBoxW(
                             h,
-                            wide("本次运行将启用临时代理脚本并暂停代理自动检测。遇到 FakeIP 时，会将待识别的域名交给 Cloudflare 加密 DNS 查询，不发送网页路径或内容。\n\n命中 Cloudflare 后优先连接真实地址，可能绕过原代理分流。系统 TUN 仍可能接管连接。\n\n如有本机 HTTP 代理，直连建连失败时回退至该代理，其他网站沿用原代理和例外设置。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
+                            wide("本次运行将启用临时代理脚本并暂停代理自动检测。遇到 FakeIP 时，会将待识别的域名交给 Cloudflare 加密 DNS 查询，不发送网页路径或内容。\n\n命中 Cloudflare 后会尝试通过 Wi-Fi 和以太网并行直连，可能绕过代理或 TUN，并消耗手机共享等计费流量。系统仍可能接管连接。\n\n如有本机 HTTP 代理，直连建连失败时回退至该代理，其他网站沿用原代理和例外设置。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
                             wide("Cloudflare 动态优选").as_ptr(),
                             0x124,
                         ) == 6 {

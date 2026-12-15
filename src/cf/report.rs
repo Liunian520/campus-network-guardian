@@ -1,3 +1,4 @@
+use super::routes::Route;
 use std::{
     net::IpAddr,
     sync::{Arc, Mutex, OnceLock},
@@ -7,13 +8,15 @@ use std::{
 #[derive(Debug)]
 pub(super) struct Baseline {
     pub ip: IpAddr,
+    pub route: Route,
     pub elapsed: OnceLock<Option<Duration>>,
 }
 
 impl Baseline {
-    pub fn new(ip: IpAddr) -> Self {
+    pub fn new(ip: IpAddr, route: Route) -> Self {
         Self {
             ip,
+            route,
             elapsed: OnceLock::new(),
         }
     }
@@ -22,6 +25,8 @@ impl Baseline {
 #[derive(Debug)]
 pub(super) struct Choice {
     pub ip: IpAddr,
+    pub route: Route,
+    pub cached: bool,
     pub candidates: usize,
     pub tcp: Duration,
     pub reference: Arc<Baseline>,
@@ -90,7 +95,8 @@ pub(super) fn off(replaced: bool) -> [String; 6] {
         .into(),
         "如何看优选效果".into(),
         "优选成功率表示已完成的优选中，收到响应的比例。".into(),
-        "最近一次结果会显示选中的 IP 和建连耗时变化。\r\n建连更快不代表下载速度同比提升。".into(),
+        "最近一次结果会显示选中的出口、IP 和建连耗时变化。\r\n建连更快不代表下载速度同比提升。"
+            .into(),
     ]
 }
 
@@ -106,27 +112,27 @@ impl Choice {
         let tcp = ms(self.tcp);
         if self.candidates == 1 {
             return (
-                "仅有一个可用地址".into(),
-                format!("TCP 建连 {tcp}，没有其他地址可比较"),
+                "本次仅尝试一个组合".into(),
+                format!("TCP 建连 {tcp}，没有其他线路可比较"),
             );
         }
-        if self.ip == self.reference.ip {
+        if self.ip == self.reference.ip && self.route == self.reference.route {
             return (
-                "本次沿用首个候选 IP".into(),
-                format!("已比较 {} 个候选地址，建连耗时 {tcp}", self.candidates),
+                "本次沿用首选线路".into(),
+                format!("已尝试 {} 个组合，建连耗时 {tcp}", self.candidates),
             );
         }
         let baseline = match self.reference.elapsed.get() {
             None => {
                 return (
-                    "已切换地址".into(),
-                    format!("选中地址建连 {tcp}，等待首个候选 IP返回结果"),
+                    "已切换线路".into(),
+                    format!("选中线路建连 {tcp}，等待首选线路返回结果"),
                 )
             }
             Some(None) => {
                 return (
-                    "首个 IP 未连通，已切换地址".into(),
-                    format!("选中地址建连 {tcp}"),
+                    "首选线路未连通，已切换线路".into(),
+                    format!("选中线路建连 {tcp}"),
                 )
             }
             Some(Some(t)) => *t,
@@ -147,7 +153,7 @@ impl Choice {
         };
         (
             title,
-            format!("首个候选 IP {}   →   选中 IP {tcp}", ms(baseline)),
+            format!("首选线路 {}   →   选中线路 {tcp}", ms(baseline)),
         )
     }
 }
@@ -205,14 +211,24 @@ impl Results {
                     title,
                     body,
                     format!(
-                        "{}\r\n首段响应 {}   ·   {} 个候选   ·   {time}",
+                        "{}\r\n{}   ·   {} 个组合   ·   {}\r\n首段响应 {}   ·   {time}",
                         if c.ip != c.reference.ip && c.ip.is_ipv4() && c.reference.ip.is_ipv4() {
                             format!("{}   →   {}", c.reference.ip, c.ip)
                         } else {
                             format!("选中 IP  {}", c.ip)
                         },
-                        ms(c.first),
-                        c.candidates
+                        if c.route == c.reference.route {
+                            c.route.label().to_string()
+                        } else {
+                            format!("{} → {}", c.reference.route.label(), c.route.label())
+                        },
+                        c.candidates,
+                        if c.cached {
+                            "参考近期优选"
+                        } else {
+                            "实时优选"
+                        },
+                        ms(c.first)
                     ),
                 )
             }
@@ -252,10 +268,15 @@ mod tests {
         Choice {
             ip: "104.16.123.96".parse().unwrap(),
             candidates: 2,
+            route: Route::System,
+            cached: false,
             tcp: Duration::from_millis(48),
             first: Duration::from_millis(146),
             observed: Instant::now(),
-            reference: Arc::new(Baseline::new("104.16.124.96".parse().unwrap())),
+            reference: Arc::new(Baseline::new(
+                "104.16.124.96".parse().unwrap(),
+                Route::System,
+            )),
         }
     }
     #[test]
@@ -316,6 +337,29 @@ mod tests {
             .unwrap();
         assert!(near.comparison().0.contains("相近"));
     }
+    #[test]
+    fn same_ip_on_another_exit_is_not_an_ip_change() {
+        let mut choice = selected();
+        choice.ip = choice.reference.ip;
+        choice.route = Route::Physical {
+            index: 2,
+            source: std::net::Ipv4Addr::LOCALHOST,
+            gateway: std::net::Ipv4Addr::LOCALHOST,
+            wifi: true,
+        };
+        choice
+            .reference
+            .elapsed
+            .set(Some(Duration::from_millis(80)))
+            .unwrap();
+        let results = Mutex::new(Results::default());
+        Attempt::new(&results).finish(Outcome::Selected(choice));
+        let report = results.lock().unwrap().display(0);
+        assert!(report[2].contains("更换 IP 0 次"));
+        assert!(report[3].contains("节省 32 ms"));
+        assert!(report[5].contains("系统线路 → Wi-Fi"));
+    }
+
     #[test]
     fn a_rounded_rate_does_not_hide_a_failure() {
         let r = Results {
