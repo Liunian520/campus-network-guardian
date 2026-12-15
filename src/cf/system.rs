@@ -10,6 +10,7 @@ use windows_sys::Win32::{
     Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
 };
 
+static REPLACED: AtomicBool = AtomicBool::new(false);
 static CURRENT: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 type Result<T> = std::result::Result<T, String>;
 
@@ -167,8 +168,9 @@ pub(super) fn manual_proxy_for_test() -> Option<Upstream> {
 fn active(old: u32) -> u32 {
     PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL | (old & PROXY_TYPE_PROXY)
 }
-fn available(flags: u32, url: &str) -> bool {
-    flags & !(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT | PROXY_TYPE_PROXY) == 0 && url.is_empty()
+// WinINet retains the last PAC address even when the script switch is off.
+fn available(flags: u32) -> bool {
+    flags & !(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT | PROXY_TYPE_PROXY) == 0
 }
 
 pub fn mode() -> String {
@@ -178,6 +180,7 @@ pub fn mode() -> String {
             format!("代理共存 · 回退 {} 次", s.fallback.load(Ordering::Relaxed))
         }
         Some(_) => "独立优选".into(),
+        None if REPLACED.load(Ordering::Relaxed) => "系统代理已更改 · 已关闭".into(),
         None => "已关闭".into(),
     }
 }
@@ -196,15 +199,17 @@ pub fn poll() -> Result<()> {
         return Ok(());
     }
     restore()?;
-    if changed && (owned || (url.is_empty() && flags & PROXY_TYPE_AUTO_PROXY_URL == 0)) {
+    if changed && (owned || available(flags)) {
         current?;
         toggle()?;
+    } else {
+        REPLACED.store(true, Ordering::Relaxed);
     }
     Ok(())
 }
 
 fn restore_flags(old: u32, ours: &str, flags: u32, url: &str) -> Option<u32> {
-    if url != ours || !ours.starts_with("http://127.0.0.1:") || !available(old, "") {
+    if url != ours || !ours.starts_with("http://127.0.0.1:") || !available(old) {
         return None;
     }
     // Only remove our PAC flag when the user has independently changed flags.
@@ -215,15 +220,73 @@ fn restore_flags(old: u32, ours: &str, flags: u32, url: &str) -> Option<u32> {
     })
 }
 
+// A dormant PAC URL may contain a token. Keep the recovery file bound to
+// the current Windows account and continue to accept legacy two-field files.
+fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        },
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len().try_into().map_err(|_| "代理恢复记录过大")?,
+        pbData: data.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return Err(format!(
+                "无法处理代理恢复记录，{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Ok(bytes)
+    }
+}
+
+fn decode(data: &[u8]) -> Result<(u32, String, String)> {
+    if let Ok((flags, ours)) = serde_json::from_slice::<(u32, String)>(data) {
+        return Ok((flags, ours, String::new()));
+    }
+    serde_json::from_slice(&protect(data, false)?)
+        .map_err(|_| "代理恢复记录损坏，请检查 Windows 代理设置".into())
+}
+
 pub fn restore() -> Result<()> {
     let path = marker()?;
     match fs::read(&path) {
         Ok(data) => {
-            let (old, ours): (u32, String) = serde_json::from_slice(&data)
-                .map_err(|_| "代理恢复记录损坏，请检查 Windows 代理设置")?;
+            let (old, ours, previous) = decode(&data)?;
             let (flags, url) = settings(None)?;
             if let Some(next) = restore_flags(old, &ours, flags, &url) {
-                settings(Some((next, "")))?;
+                settings(Some((next, &previous)))?;
             }
             fs::remove_file(path).map_err(|e| e.to_string())?;
         }
@@ -241,8 +304,8 @@ pub fn toggle() -> Result<()> {
         return restore();
     }
     restore()?;
-    let (old, url) = settings(None)?;
-    if !available(old, &url) {
+    let (old, previous) = settings(None)?;
+    if !available(old) {
         return Err("已有其他代理脚本，已保留原设置。共存模式支持本机手动 HTTP 代理。".into());
     }
     let upstream = upstream_for_flags(old)?;
@@ -264,7 +327,12 @@ pub fn toggle() -> Result<()> {
     let url = format!("http://{addr}{route}");
     let path = marker()?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    fs::write(&path, serde_json::to_vec(&(old, &url)).unwrap()).map_err(|e| e.to_string())?;
+    let record = if previous.is_empty() {
+        serde_json::to_vec(&(old, &url)).unwrap()
+    } else {
+        protect(&serde_json::to_vec(&(old, &url, &previous)).unwrap(), true)?
+    };
+    fs::write(&path, record).map_err(|e| e.to_string())?;
     let service = Arc::new(Service {
         url: url.clone(),
         upstream,
@@ -272,7 +340,7 @@ pub fn toggle() -> Result<()> {
     });
     service.listen(listener, route).map_err(|e| e.to_string())?;
     let unchanged = settings(None).and_then(|(flags, script)| {
-        Ok(flags == old && script.is_empty() && upstream_for_flags(flags)? == service.upstream)
+        Ok(flags == old && script == previous && upstream_for_flags(flags)? == service.upstream)
     });
     if !matches!(unchanged, Ok(true)) {
         service.close();
@@ -282,6 +350,7 @@ pub fn toggle() -> Result<()> {
         service.close();
         return Err(e);
     }
+    REPLACED.store(false, Ordering::Relaxed);
     *CURRENT.lock().unwrap() = Some(service);
     let mask = PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_PROXY;
     if !matches!(settings(None),Ok((flags,actual)) if flags & mask == active(old) & mask && actual == url)
@@ -297,10 +366,25 @@ mod tests {
     use super::*;
     #[test]
     fn protect_existing_proxy() {
-        assert!(available(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT, ""));
-        assert!(!available(active(0), ""));
-        assert!(available(PROXY_TYPE_PROXY, ""));
-        assert!(!available(PROXY_TYPE_DIRECT, "http://example.org/script"));
+        assert!(available(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT));
+        assert!(available(PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY));
+        assert!(!available(active(0)));
+        assert!(!available(active(PROXY_TYPE_PROXY)));
+    }
+    #[test]
+    fn inactive_url_recovery_and_legacy_files() {
+        let old = (
+            3u32,
+            String::from("http://127.0.0.1:1234/guardian.pac"),
+            String::from("http://127.0.0.1:9876/old.pac?token=private"),
+        );
+        let data = protect(&serde_json::to_vec(&old).unwrap(), true).unwrap();
+        assert!(!String::from_utf8_lossy(&data).contains("private"));
+        assert_eq!(decode(&data).unwrap(), old);
+        assert_eq!(
+            decode(br#"[3,"ours"]"#).unwrap(),
+            (3, "ours".into(), String::new())
+        );
     }
     #[test]
     fn restore_only_owned_pac_and_keep_external_changes() {
@@ -324,5 +408,42 @@ mod tests {
     #[test]
     fn read_windows_options_without_writing() {
         settings(None).unwrap();
+    }
+
+    #[test]
+    #[ignore = "temporarily enables the current user's PAC; run explicitly on a test desktop"]
+    fn live_toggle_restore() {
+        if std::env::var("CNG_TEST_PAC").as_deref() != Ok("1") {
+            return;
+        }
+        assert!(!marker().unwrap().exists());
+        let before = settings(None).unwrap();
+        assert!(available(before.0));
+        let proxy = upstream_for_flags(before.0).unwrap();
+        assert!(proxy.is_some());
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = restore();
+            }
+        }
+        let cleanup = Cleanup;
+
+        toggle().unwrap();
+        for _ in 0..4 {
+            thread::sleep(Duration::from_millis(600));
+            let (flags, url) = settings(None).unwrap();
+            assert_eq!(flags, active(before.0));
+            assert!(url.starts_with("http://127.0.0.1:"));
+            poll().unwrap();
+            assert!(enabled());
+            assert!(upstream_for_flags(flags).unwrap() == proxy);
+        }
+        drop(cleanup);
+        assert!(
+            settings(None).unwrap() == before,
+            "previous PAC settings were not restored"
+        );
+        assert!(upstream_for_flags(before.0).unwrap() == proxy);
     }
 }
