@@ -17,60 +17,23 @@ type Result<T> = std::result::Result<T, String>;
 pub fn enabled() -> bool {
     CURRENT.lock().unwrap().is_some()
 }
-pub fn report() -> [String; 3] {
+pub fn report() -> [String; 6] {
     let guard = CURRENT.lock().unwrap();
-    let Some(s) = guard.as_ref() else {
-        return [
-            "开启后统计 Cloudflare 命中和实际响应".into(),
-            "支持 FakeIP 和本机 HTTP 代理。只对识别出的 Cloudflare 地址进行优选。".into(),
-            "可查看候选地址、TCP 建连和首段响应耗时。已有连接保持原线路。".into(),
-        ];
-    };
-    let num = |v: &AtomicUsize| v.load(Ordering::Relaxed);
-    let hits = num(&s.hits);
-    let total = hits + num(&s.misses) + num(&s.unresolved);
-    let rate = if total == 0 {
-        "暂无".into()
+    if let Some(s) = guard.as_ref() {
+        s.results
+            .lock()
+            .unwrap()
+            .display(s.unresolved.load(Ordering::Relaxed))
     } else {
-        format!("{:.0}%", 100.0 * hits as f64 / total as f64)
-    };
-    let stats = format!(
-        "命中 {hits}/{total}（{rate}）  ·  收到响应 {} 次  ·  回退 {} 次",
-        num(&s.tunnels),
-        num(&s.fallback)
-    );
-    let choice = match *s.last_choice.lock().unwrap() {
-        Some(Choice {
-            ip,
-            candidates: n,
-            tcp_ms: tcp,
-            first_ms: first,
-            observed: t,
-        }) => format!(
-            "最近选择 {ip}（{n} 个候选） · {} 秒前\r\nTCP 建连 {tcp} ms    首段响应 {first} ms",
-            t.elapsed().as_secs()
-        ),
-        None if hits > 0 => "已命中 Cloudflare，尚未收到优选线路响应。".into(),
-        None if num(&s.unresolved) > 0 => {
-            "尚无优选响应。加密 DNS 未能确认部分域名，已尝试原线路。".into()
-        }
-        None if total > 0 => "尚无优选响应。未命中 Cloudflare 的请求使用原线路。".into(),
-        None => "等待使用系统代理的应用发起 HTTPS 新连接。".into(),
-    };
-    let detail = format!(
-        "FakeIP {} 次  ·  解析未确认 {} 次  ·  连接失败 {} 次\r\n命中率只统计交给守护判断的连接。",
-        num(&s.fake),
-        num(&s.unresolved),
-        num(&s.failed)
-    );
-    [stats, choice, detail]
+        report::off(REPLACED.load(Ordering::Relaxed))
+    }
 }
 pub fn count() -> usize {
     CURRENT
         .lock()
         .unwrap()
         .as_ref()
-        .map_or(0, |s| s.tunnels.load(Ordering::Relaxed))
+        .map_or(0, |s| s.results.lock().unwrap().success)
 }
 
 fn marker() -> Result<PathBuf> {
@@ -211,29 +174,6 @@ fn active(old: u32) -> u32 {
 // WinINet retains the last PAC address even when the script switch is off.
 fn available(flags: u32) -> bool {
     flags & !(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT | PROXY_TYPE_PROXY) == 0
-}
-
-pub fn mode() -> String {
-    let guard = CURRENT.lock().unwrap();
-    match guard.as_ref() {
-        Some(s) => {
-            let via = if s.fake.load(Ordering::Relaxed) > 0 {
-                "FakeIP"
-            } else if s.upstream.is_some() {
-                "代理共存"
-            } else {
-                "独立模式"
-            };
-            let status = match *s.last_choice.lock().unwrap() {
-                Some(c) if c.observed.elapsed() < Duration::from_secs(60) => "近期已优选",
-                Some(_) => "等待新连接",
-                None => "等待优选响应",
-            };
-            format!("{via} · {status}")
-        }
-        None if REPLACED.load(Ordering::Relaxed) => "系统代理已更改 · 已关闭".into(),
-        None => "已关闭".into(),
-    }
 }
 
 // If a proxy client replaces our PAC, never overwrite its script. When the
@@ -499,7 +439,7 @@ mod tests {
             ] {
                 let response =
                     crate::winhttp::get(host, path, "", Duration::from_secs(15)).unwrap();
-                eprintln!("{host} HTTP {} {} {:?}", response.status, mode(), report());
+                eprintln!("{host} HTTP {} {:?}", response.status, report());
                 assert!((200..400).contains(&response.status));
             }
             assert!(count() >= initial + 2);

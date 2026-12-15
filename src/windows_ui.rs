@@ -905,6 +905,8 @@ mod win {
     const C_CF_SCOPE: usize = 157;
     const C_CF_HELP: usize = 158;
     const C_CF_NOTE: usize = 159;
+    const C_CF_RATE_LABEL: usize = 160;
+    const C_CF_RATE: usize = 161;
     const PAGE_CF: u8 = 4;
     const PAGE_OVERVIEW: u8 = 1;
     const PAGE_SETTINGS: u8 = 2;
@@ -1910,7 +1912,7 @@ mod win {
                 C_TITLE | C_SETTINGS_TITLE | C_DIAGNOSTICS_TITLE | C_CF_TITLE
             ) {
                 TITLE_FONT
-            } else if matches!(id, C_STATUS_HEAD | C_CF_STATE) {
+            } else if matches!(id, C_STATUS_HEAD | C_CF_STATE | C_CF_RATE) {
                 HERO_FONT
             } else if matches!(
                 id,
@@ -1919,7 +1921,8 @@ mod win {
                 SECTION_FONT
             } else if matches!(
                 id,
-                C_CF_LABEL
+                C_CF_RATE_LABEL
+                    | C_CF_LABEL
                     | C_CF_SUBTITLE
                     | C_CF_NOTE
                     | C_SUBTITLE
@@ -3333,7 +3336,7 @@ mod win {
             AppendMenuW(m, 0, M_CHECK, wide("立即检查").as_ptr());
             AppendMenuW(m, 0, M_SETTINGS, wide("设置").as_ptr());
             let cf_label = if crate::cf::enabled() {
-                format!("Cloudflare 动态优选 · 已接入 {} 次", crate::cf::count())
+                format!("Cloudflare 动态优选 · 已成功 {} 次", crate::cf::count())
             } else {
                 "Cloudflare 动态优选 · 已关闭".into()
             };
@@ -3364,19 +3367,12 @@ mod win {
     }
     unsafe fn refresh_cf(h: Handle) {
         let enabled = crate::cf::enabled();
-        let mode = crate::cf::mode();
-        let [stats, choice, detail] = crate::cf::report();
+        let [state, rate, stats, title, choice, detail] = crate::cf::report();
         for (id, label) in [
-            (C_CF_STATE, mode.as_str()),
+            (C_CF_STATE, state.as_str()),
+            (C_CF_RATE, rate.as_str()),
             (C_CF_STATS, stats.as_str()),
-            (
-                C_CF_SCOPE,
-                if enabled {
-                    "最近线路"
-                } else {
-                    "适用范围"
-                },
-            ),
+            (C_CF_SCOPE, title.as_str()),
             (C_CF_HELP, choice.as_str()),
             (C_CF_NOTE, detail.as_str()),
             (
@@ -4449,8 +4445,10 @@ mod win {
                 let id = GetDlgCtrlID(l as Handle) as usize;
                 let hero = matches!(
                     id,
-                    C_CF_LABEL
+                    C_CF_RATE_LABEL
+                        | C_CF_LABEL
                         | C_CF_STATE
+                        | C_CF_RATE
                         | C_CF_STATS
                         | C_STATUS
                         | C_STATUS_LABEL
@@ -4492,7 +4490,7 @@ mod win {
                     if id == C_FORM_FEEDBACK && FORM_ERROR_FIELD != 0 {
                         theme::DANGER_TEXT
                     } else if hero {
-                        if matches!(id, C_STATUS_HEAD | C_CF_STATE) {
+                        if matches!(id, C_STATUS_HEAD | C_CF_STATE | C_CF_RATE) {
                             theme::TEXT_ON_HERO
                         } else {
                             theme::TEXT_HERO_SECONDARY
@@ -5010,17 +5008,26 @@ mod win {
                 M_OPEN,
             );
             BUILD_PAGE = PAGE_CF;
-            for (id, caption,x,y,width,height) in [
-                (C_CF_TITLE,"Cloudflare 动态优选",192,24,544,32),
-                (C_CF_SUBTITLE,"根据建连速度和近期稳定性，为新连接选择线路",192,60,544,24),
-                (C_CF_LABEL,"本次运行",216,116,496,20),
-                (C_CF_STATE,"已关闭",216,142,496,36),
-                (C_CF_STATS,"",216,185,496,48),
-                (C_CF_SCOPE,"适用范围",216,340,496,24),
-                (C_CF_HELP,"使用系统代理的应用访问 Cloudflare 时，优先直连最多 4 个地址。建连失败时回退到原本机代理。",216,378,496,60),
-                (C_CF_NOTE,"支持本机 HTTP 代理共存，其他网站沿用原代理规则。\r\n关闭优选或退出程序后恢复代理设置。",216,444,496,60),
+            for (id, caption, x, y, width, height) in [
+                (C_CF_TITLE, "Cloudflare 动态优选", 192, 24, 544, 32),
+                (
+                    C_CF_SUBTITLE,
+                    "成功率按收到响应的连接计算，不代表网速提升幅度。",
+                    192,
+                    60,
+                    544,
+                    24,
+                ),
+                (C_CF_LABEL, "优化状态", 216, 116, 252, 20),
+                (C_CF_STATE, "已关闭", 216, 142, 252, 36),
+                (C_CF_RATE_LABEL, "优选成功率", 500, 116, 212, 20),
+                (C_CF_RATE, "—", 500, 142, 212, 36),
+                (C_CF_STATS, "", 216, 188, 496, 44),
+                (C_CF_SCOPE, "", 216, 340, 496, 26),
+                (C_CF_HELP, "", 216, 378, 496, 48),
+                (C_CF_NOTE, "", 216, 436, 496, 66),
             ] {
-                control(h,"STATIC",caption,0,x,y,width,height,id);
+                control(h, "STATIC", caption, 0, x, y, width, height, id);
             }
             control(
                 h,

@@ -68,14 +68,15 @@ $previewText = @'
 #![allow(dead_code, unused_imports)]
 mod cf {
     pub fn enabled()->bool { std::env::var_os("CAMPUS_UI_PREVIEW_CF").is_some() }
-    pub fn mode()->String { if enabled() {"FakeIP · 近期已优选"} else {"已关闭"}.into() }
     pub fn poll()->Result<(),String> { Ok(()) }
     pub fn count()->usize { 0 }
-    pub fn report()->[String;3] {
-        if enabled(){return ["命中 2/4（50%）  ·  收到响应 2 次  ·  回退 0 次".into(),
-        "最近选择 104.16.123.96（2 个候选） · 3 秒前\r\nTCP 建连 8 ms    首段响应 682 ms".into(),
-        "FakeIP 4 次  ·  解析未确认 0 次  ·  连接失败 0 次\r\n命中率只统计交给守护判断的连接。".into()]}
-        ["开启后统计 Cloudflare 命中和实际响应".into(),"支持 FakeIP 和本机 HTTP 代理。只对识别出的 Cloudflare 地址进行优选。".into(),"可查看候选地址、TCP 建连和首段响应耗时。已有连接保持原线路。".into()] }
+    pub fn report()->[String;6] {
+        if enabled(){return ["优选已生效".into(),"96.8%".into(),"成功 121/125 次   ·   更换 IP 42 次   ·   回退 3 次   ·   失败 1 次".into(),
+            "本次建连节省 38 ms".into(),"首个候选 IP 86 ms   →   选中 IP 48 ms".into(),
+            "104.16.124.96   →   104.16.123.96\r\n首段响应 146 ms   ·   2 个候选   ·   3 秒前".into()]}
+        ["已关闭".into(),"—".into(),"开启后自动比较 Cloudflare 新连接的可用地址。".into(),
+        "如何看优选效果".into(),"优选成功率表示已完成的优选中，收到响应的比例。".into(),
+        "最近一次结果会显示选中的 IP 和建连耗时变化。\r\n建连更快不代表下载速度同比提升。".into()] }
     pub fn toggle()->Result<(),String> { Ok(()) }
 }
 #[path = "__UI_SOURCE__"] mod windows_ui;
@@ -110,7 +111,7 @@ fn update_fixture() -> Option<(&'static str, &'static str, Option<(u64, u64)>)> 
     Some(fixture)
 }
 fn save_fixture() -> Option<PathBuf> {
-    std::env::var_os("CAMPUS_PREVIEW_SAVE_FIXTURE").map(PathBuf::from)
+    std::env::var_os("CAMPUS_PREVIEW_SAVE_FIXTURE").filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 fn record_save_fixture(fixture: &Path, event: &str) {
     if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(fixture.join("events.txt")) {

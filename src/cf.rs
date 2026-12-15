@@ -11,8 +11,10 @@ use std::{
 };
 
 mod dns;
+mod report;
 mod system;
-pub use system::{count, enabled, mode, poll, report, restore, toggle};
+use report::{Attempt, Baseline, Choice, Outcome, Results};
+pub use system::{count, enabled, poll, report, restore, toggle};
 
 // https://www.cloudflare.com/ips-v4 and /ips-v6. Keep PAC and tunnel checks in sync.
 const RANGES: &str = "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22
@@ -160,33 +162,19 @@ fn pac(port: u16, upstream: Option<&Upstream>) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Choice {
-    ip: IpAddr,
-    candidates: usize,
-    tcp_ms: u64,
-    first_ms: u64,
-    observed: Instant,
-}
-
 #[derive(Default)]
 struct Service {
     url: String,
     upstream: Option<Upstream>,
-    fallback: AtomicUsize,
     dns: dns::Cache,
     fake: AtomicUsize,
-    misses: AtomicUsize,
     unresolved: AtomicUsize,
-    hits: AtomicUsize,
-    failed: AtomicUsize,
     responses: Mutex<HashMap<IpAddr, (Instant, u64)>>,
-    last_choice: Mutex<Option<Choice>>,
+    results: Mutex<Results>,
     wake: std::sync::OnceLock<SocketAddr>,
     stop: AtomicBool,
     active: AtomicUsize,
     pending: AtomicUsize,
-    tunnels: AtomicUsize,
 
     history: Mutex<HashMap<IpAddr, (Instant, u64)>>,
 }
@@ -241,7 +229,13 @@ impl Service {
             .collect()
     }
 
-    fn race(self: &Arc<Self>, addresses: Vec<SocketAddr>) -> io::Result<(TcpStream, u64)> {
+    fn race(
+        self: &Arc<Self>,
+        addresses: Vec<SocketAddr>,
+    ) -> io::Result<(TcpStream, Duration, Arc<Baseline>)> {
+        let baseline = Arc::new(Baseline::new(
+            addresses.first().ok_or(io::ErrorKind::NotConnected)?.ip(),
+        ));
         let (tx, rx) = mpsc::channel();
         let competing = addresses.len() > 1;
         let delays = self.delays(&addresses);
@@ -258,11 +252,17 @@ impl Service {
             let extra = delays.get(&addr.ip()).copied().unwrap_or_default();
             let tx = tx.clone();
             let svc = self.clone();
+            let reference = baseline.clone();
             if thread::Builder::new()
                 .spawn(move || {
                     let start = Instant::now();
                     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3));
                     let elapsed = start.elapsed();
+                    if addr.ip() == reference.ip {
+                        // The first address can finish after the winning connection.
+                        // No additional probe or wait on the forwarding path.
+                        let _ = reference.elapsed.set(stream.is_ok().then_some(elapsed));
+                    }
                     let penalty = extra
                         + svc.sample(
                             addr.ip(),
@@ -284,7 +284,7 @@ impl Service {
         }
         drop(tx);
         let (stream, elapsed) = rx.recv().map_err(|_| io::ErrorKind::NotConnected)?;
-        Ok((stream, elapsed.as_millis() as u64))
+        Ok((stream, elapsed, baseline))
     }
 
     fn serve(self: &Arc<Self>, mut client: TcpStream, path: &str, script: &str) -> io::Result<()> {
@@ -304,7 +304,7 @@ impl Service {
         let host = host.to_ascii_lowercase();
         let mut addresses = Vec::new();
         let mut synthetic = None;
-        let mut resolution_failed = false;
+
         for addr in (host.as_str(), 443).to_socket_addrs().into_iter().flatten() {
             if dns::fake(addr.ip()) {
                 synthetic = Some(addr);
@@ -318,28 +318,23 @@ impl Service {
             if addresses.is_empty() {
                 match self.dns.resolve(&host) {
                     Some(ips) => {
-                        if ips.is_empty() {
-                            self.misses.fetch_add(1, Ordering::Relaxed);
-                        }
                         addresses = ips;
                     }
                     None => {
-                        resolution_failed = true;
                         self.unresolved.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }
         let candidates = addresses.len();
+        let mut attempt = (candidates > 0).then(|| Attempt::new(&self.results));
         let selected = if candidates > 0 {
-            self.hits.fetch_add(1, Ordering::Relaxed);
             self.race(addresses).ok()
         } else {
             None
         };
-        let direct = selected.is_some();
-        let (mut remote, tcp) = if let Some(socket) = selected {
-            socket
+        let (mut remote, measurement) = if let Some((socket, tcp, reference)) = selected {
+            (socket, Some((tcp, reference)))
         } else {
             // A non-CF FakeIP is not a failed race. Preserve the domain for the
             // original proxy, or reconnect to the OS-resolved TUN address.
@@ -350,12 +345,7 @@ impl Service {
             } else {
                 Err(io::ErrorKind::NotConnected.into())
             };
-            (
-                original.inspect_err(|_| {
-                    self.failed.fetch_add(1, Ordering::Relaxed);
-                })?,
-                0,
-            )
+            (original?, None)
         };
         if self.stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -365,13 +355,13 @@ impl Service {
         client.set_nodelay(true)?;
         remote.set_nodelay(true)?;
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        if !direct && (candidates > 0 || resolution_failed) {
-            self.fallback.fetch_add(1, Ordering::Relaxed);
-        }
-        if !direct {
+        let Some((tcp, reference)) = measurement else {
+            if let Some(a) = attempt.take() {
+                a.finish(Outcome::Fallback);
+            }
             remote.write_all(&buffered)?;
             return relay(client, remote);
-        }
+        };
         // The virtual adapter may acknowledge TCP locally. Time only the first
         // round trip, forwarding the encrypted bytes unchanged and exactly once.
         let ip = remote.peer_addr()?.ip();
@@ -395,16 +385,16 @@ impl Service {
             let elapsed = started.elapsed();
             self.response(ip, received.then_some(elapsed));
             if received {
-                *self.last_choice.lock().unwrap() = Some(Choice {
-                    ip,
-                    candidates,
-                    tcp_ms: tcp,
-                    first_ms: elapsed.as_millis() as u64,
-                    observed: Instant::now(),
-                });
-                self.tunnels.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.failed.fetch_add(1, Ordering::Relaxed);
+                if let Some(a) = attempt.take() {
+                    a.finish(Outcome::Selected(Choice {
+                        ip,
+                        candidates,
+                        tcp,
+                        reference,
+                        first: elapsed,
+                        observed: Instant::now(),
+                    }));
+                }
             }
         })
     }
@@ -484,7 +474,9 @@ fn relay_observed(
     })?;
     let mut buf = [0u8; 8192];
     let first = remote.read(&mut buf);
-    observe(matches!(first,Ok(n) if n>0));
+    // An immediate TLS Alert (record type 21) is not a usable response.
+    // Forward every record unchanged, including alerts.
+    observe(matches!(first,Ok(n) if n>0 && buf[0]!=21));
     let result = first.and_then(|n| {
         if n == 0 {
             return Ok(0);
@@ -586,10 +578,28 @@ mod tests {
         svc.close();
     }
     #[test]
+    fn immediate_tls_alert_is_relayed_but_not_counted_as_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let local = listener.accept().unwrap().0;
+        let record = [21, 3, 3, 0, 2, 2, 40];
+        server.write_all(&record).unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut received = None;
+        relay_observed(local, remote, |ok| received = Some(ok)).unwrap();
+        assert_eq!(received, Some(false));
+        let mut data = [0; 7];
+        client.read_exact(&mut data).unwrap();
+        assert_eq!(data, record);
+    }
+    #[test]
     fn race_and_relay() {
         let svc = Arc::new(Service::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (outgoing, _) = svc.race(vec![listener.local_addr().unwrap()]).unwrap();
+        let (outgoing, _, _) = svc.race(vec![listener.local_addr().unwrap()]).unwrap();
         let peer = listener.accept().unwrap().0;
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let input = listener.accept().unwrap().0;
@@ -684,14 +694,21 @@ mod tests {
     #[ignore = "requires public network access"]
     fn live_https() {
         let (svc, addr) = start();
-        fetch_https(addr);
+        let mut ok = true;
+        for _ in 0..3 {
+            ok &= fetch_https(addr);
+            let results = svc.results.lock().unwrap();
+            eprintln!(
+                "FakeIP {} {:?}",
+                svc.fake.load(Ordering::Relaxed),
+                results.display(svc.unresolved.load(Ordering::Relaxed))
+            );
+        }
         svc.close();
-        eprintln!(
-            "FakeIP {} selected {:?}",
-            svc.fake.load(Ordering::Relaxed),
-            svc.last_choice.lock().unwrap()
-        );
-        assert_eq!(svc.tunnels.load(Ordering::Relaxed), 1);
+        let results = svc.results.lock().unwrap();
+        assert!(ok);
+        assert_eq!(results.success, 3);
+        assert_eq!(results.display(0)[1], "100%");
     }
 
     #[test]
@@ -711,14 +728,14 @@ mod tests {
         // Exhaust direct dial slots deterministically, without changing Windows settings.
         svc.pending.store(128, Ordering::Relaxed);
         svc.listen(listener, "/test.pac".into()).unwrap();
-        fetch_https(addr);
+        assert!(fetch_https(addr));
         svc.close();
-        assert_eq!(svc.tunnels.load(Ordering::Relaxed), 0);
-        assert_eq!(svc.hits.load(Ordering::Relaxed), 1);
-        assert_eq!(svc.fallback.load(Ordering::Relaxed), 1);
+        assert_eq!(svc.results.lock().unwrap().success, 0);
+        assert_eq!(svc.results.lock().unwrap().completed(), 1);
+        assert_eq!(svc.results.lock().unwrap().fallback, 1);
     }
 
-    fn fetch_https(addr: SocketAddr) {
+    fn fetch_https(addr: SocketAddr) -> bool {
         let status = std::process::Command::new("curl.exe")
             .args([
                 "--proxy",
@@ -732,7 +749,7 @@ mod tests {
             ])
             .status()
             .unwrap();
-        assert!(status.success());
+        status.success()
     }
 
     #[test]
