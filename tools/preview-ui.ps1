@@ -349,6 +349,7 @@ fn main() {
             }),
         },
         request_preview_elevation,
+        || "系统主网络（IPv4）：预览无线网卡 · 总权重 36".into(),
     );
     drop(retained_receiver);
     if let Some(worker) = fixture_worker { let _ = worker.join(); }
@@ -1392,7 +1393,7 @@ function Test-PreviewRouteElevation([IntPtr]$Window, [string]$Fixture) {
         throw 'A normal single-network save did not complete without requesting permission.'
     }
     Submit-Save 2
-    if ([GuardianPreviewNative]::IsWindowEnabled($save) -or (Read-PreviewControl $Window 121) -notmatch 'Windows 授权窗口') {
+    if ([GuardianPreviewNative]::IsWindowEnabled($save) -or (Read-PreviewControl $Window 121) -notmatch 'Windows 管理员授权') {
         throw 'The native form did not show and gate the pending authorization.'
     }
     [GuardianPreviewNative]::SendMessage($settings, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
@@ -1401,12 +1402,12 @@ function Test-PreviewRouteElevation([IntPtr]$Window, [string]$Fixture) {
     [GuardianPreviewNative]::SendMessage($overview, 0xf5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Set-Content -LiteralPath (Join-Path $Fixture 'authorization.txt') -Value 'declined'
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        if ((Read-PreviewControl $Window 121) -match '尚未应用') { break }
+        if ((Read-PreviewControl $Window 121) -match '没有确认权重调整结果') { break }
         Start-Sleep -Milliseconds 90
     }
     $declined = Read-PreviewControl $Window 121
     $events = @(Get-Content -LiteralPath $tracePath)
-    if ($declined -notmatch '设置已保存' -or $declined -notmatch '已取消 Windows 授权' -or $declined -notmatch '尚未应用' -or
+    if ($declined -notmatch '设置已保存' -or $declined -notmatch '已取消 Windows 授权' -or $declined -notmatch '没有确认权重调整结果' -or
         -not [GuardianPreviewNative]::IsWindowEnabled($save) -or ($events -join ',') -ne 'save-failed,saved-single,saved-dual,request') {
         throw "Declined authorization did not preserve the running app and successful save. Events: $($events -join ',')"
     }
@@ -1425,10 +1426,10 @@ function Test-PreviewRouteElevation([IntPtr]$Window, [string]$Fixture) {
     Submit-Save 2
     Set-Content -LiteralPath (Join-Path $Fixture 'authorization.txt') -Value 'accepted'
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
-        if ((Read-PreviewControl $Window 121) -match '下次登录 Windows 后生效') { break }
+        if ((Read-PreviewControl $Window 121) -match '下次登录 Windows 后由选路组件尝试调整') { break }
         Start-Sleep -Milliseconds 90
     }
-    if ($previewProcess.HasExited -or (Read-PreviewControl $Window 121) -notmatch '下次登录 Windows 后生效' -or
+    if ($previewProcess.HasExited -or (Read-PreviewControl $Window 121) -notmatch '下次登录 Windows 后由选路组件尝试调整' -or
         -not [GuardianPreviewNative]::IsWindowEnabled($save)) {
         throw 'Accepted registration did not preserve the running app and report deferred activation.'
     }
@@ -1521,6 +1522,12 @@ try {
             throw 'Connection Diagnostics is missing from the sidebar.'
         }
         Start-Sleep -Milliseconds 200
+        if ($capturePage -eq 'overview') {
+            $routeDetail = Read-PreviewControl $previewWindow 122
+            if ($routeDetail -notmatch '系统主网络（IPv4）：预览无线网卡 · 总权重 36') {
+                throw 'The overview does not show the observed Windows route separately.'
+            }
+        }
         if ($capturePage -eq 'overview' -and $Status -eq 'dual' -and $WindowHeight -ge 650) {
             $bounds = [GuardianPreviewNative+Rect]::new()
             $action = [GuardianPreviewNative+Rect]::new()

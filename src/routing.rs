@@ -13,6 +13,50 @@ pub fn default_metric(target: RouteTarget) -> Option<u32> {
     effective_metric(route.metric, route.route.metric).ok()
 }
 
+#[cfg(windows)]
+pub use windows::observe_system_ipv4_route;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Eq, PartialEq)]
+pub enum SystemIpv4Route {
+    Default {
+        interface: String,
+        metric: Option<u32>,
+    },
+    DestinationSpecific,
+    NoRoute,
+    Unconfirmed,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RouteLookup {
+    index: u32,
+    gateway: Ipv4Addr,
+    is_default: bool,
+}
+
+#[cfg(any(windows, test))]
+fn classify_system_ipv4_routes(
+    lookups: [io::Result<Option<RouteLookup>>; 2],
+    describe: impl FnOnce(RouteLookup) -> SystemIpv4Route,
+) -> SystemIpv4Route {
+    match lookups {
+        [Ok(Some(a)), Ok(Some(b))] if a == b && a.is_default && a.index != 0 => describe(a),
+        [Ok(None), Ok(None)] => SystemIpv4Route::NoRoute,
+        [Ok(Some(_)), Ok(_)] | [Ok(None), Ok(Some(_))] => SystemIpv4Route::DestinationSpecific,
+        _ => SystemIpv4Route::Unconfirmed,
+    }
+}
+
+#[cfg(windows)]
+pub fn preferred_metric_is_lower(
+    preferred: RouteTarget,
+    backup: RouteTarget,
+) -> io::Result<Option<bool>> {
+    pair_has_lower_metric(&windows::NativeRouteTable, preferred, backup)
+}
+
 #[derive(Default)]
 pub struct RoutePreference {
     #[cfg(any(windows, test))]
@@ -180,8 +224,25 @@ impl RoutePreference {
             },
             original_metric,
         });
-        Ok(true)
+        // An accepted write is not proof that the preferred route now wins.
+        // Re-read both effective metrics; any concurrent change is visible.
+        Ok(pair_has_lower_metric(table, preferred_target, backup_target)? == Some(true))
     }
+}
+
+#[cfg(any(windows, test))]
+fn pair_has_lower_metric(
+    table: &impl RouteTable,
+    preferred: RouteTarget,
+    backup: RouteTarget,
+) -> io::Result<Option<bool>> {
+    let Some((preferred, backup)) = find_pair(table, preferred, backup)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        effective_metric(preferred.metric, preferred.route.metric)?
+            < effective_metric(backup.metric, backup.route.metric)?,
+    ))
 }
 
 #[cfg(any(windows, test))]
@@ -215,16 +276,74 @@ fn checked_metric(metric: Option<u32>) -> io::Result<u32> {
 mod windows {
     use super::*;
     use std::mem::zeroed;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, NO_ERROR};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND,
+        NO_ERROR,
+    };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetIfEntry2, GetIpForwardEntry2, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
-        SetIpForwardEntry2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, MIB_IF_ROW2,
-        MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+        GetBestRoute, GetIfEntry2, GetIpForwardEntry2, GetIpInterfaceEntry,
+        GetUnicastIpAddressEntry, SetIpForwardEntry2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+        MIB_IF_ROW2, MIB_IPFORWARDROW, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+        MIB_UNICASTIPADDRESS_ROW,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 
     pub struct NativeRouteTable;
+
+    fn system_lookup(destination: Ipv4Addr) -> io::Result<Option<RouteLookup>> {
+        // Query Windows without binding a source/interface; this sends no traffic.
+        let mut row: MIB_IPFORWARDROW = unsafe { zeroed() };
+        match unsafe { GetBestRoute(u32::from_ne_bytes(destination.octets()), 0, &mut row) } {
+            NO_ERROR => Ok(Some(RouteLookup {
+                index: row.dwForwardIfIndex,
+                gateway: Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes()),
+                is_default: row.dwForwardMask == 0 && row.dwForwardDest == 0,
+            })),
+            ERROR_NOT_FOUND | ERROR_NETWORK_UNREACHABLE | ERROR_HOST_UNREACHABLE => Ok(None),
+            error => Err(io::Error::from_raw_os_error(error as i32)),
+        }
+    }
+
+    fn describe_system_default(route: RouteLookup) -> SystemIpv4Route {
+        let mut link: MIB_IF_ROW2 = unsafe { zeroed() };
+        link.InterfaceIndex = route.index;
+        let have_alias = unsafe { GetIfEntry2(&mut link) } == NO_ERROR;
+        let alias_len = link
+            .Alias
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(link.Alias.len());
+        let interface = if have_alias && alias_len != 0 {
+            String::from_utf16_lossy(&link.Alias[..alias_len]).replace(['\r', '\n'], " ")
+        } else {
+            format!("#{}", route.index)
+        };
+
+        let mut ip: MIB_IPINTERFACE_ROW = unsafe { zeroed() };
+        ip.Family = AF_INET;
+        ip.InterfaceIndex = route.index;
+        let metric = if unsafe { GetIpInterfaceEntry(&mut ip) } == NO_ERROR {
+            let key = RouteKey {
+                luid: unsafe { ip.InterfaceLuid.Value },
+                gateway: route.gateway,
+            };
+            route_row(key)
+                .ok()
+                .flatten()
+                .and_then(|row| effective_metric(ip.Metric, row.Metric).ok())
+        } else {
+            None
+        };
+        SystemIpv4Route::Default { interface, metric }
+    }
+
+    pub fn observe_system_ipv4_route() -> SystemIpv4Route {
+        // Look at both IPv4 halves so common VPN split-default routes are not
+        // mistaken for the system-wide default. These are route-table lookups.
+        let destinations = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(208, 67, 222, 222)];
+        classify_system_ipv4_routes(destinations.map(system_lookup), describe_system_default)
+    }
 
     fn present(status: u32) -> io::Result<bool> {
         match status {
@@ -326,6 +445,60 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_primary_requires_the_same_default_route_not_just_a_healthy_link() {
+        let route = RouteLookup {
+            index: 18,
+            gateway: Ipv4Addr::UNSPECIFIED,
+            is_default: true,
+        };
+        let describe = |r: RouteLookup| SystemIpv4Route::Default {
+            interface: format!("#{}", r.index),
+            metric: Some(2),
+        };
+        assert_eq!(
+            classify_system_ipv4_routes([Ok(Some(route)), Ok(Some(route))], describe),
+            SystemIpv4Route::Default {
+                interface: "#18".into(),
+                metric: Some(2)
+            }
+        );
+        for other in [
+            RouteLookup { index: 12, ..route },
+            RouteLookup {
+                gateway: Ipv4Addr::new(192, 0, 2, 1),
+                ..route
+            },
+            RouteLookup {
+                is_default: false,
+                ..route
+            },
+        ] {
+            assert_eq!(
+                classify_system_ipv4_routes([Ok(Some(route)), Ok(Some(other))], describe),
+                SystemIpv4Route::DestinationSpecific
+            );
+        }
+        assert_eq!(
+            classify_system_ipv4_routes([Ok(None), Ok(None)], describe),
+            SystemIpv4Route::NoRoute
+        );
+        assert_eq!(
+            classify_system_ipv4_routes(
+                [Ok(Some(route)), Err(io::ErrorKind::PermissionDenied.into())],
+                describe
+            ),
+            SystemIpv4Route::Unconfirmed
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads Windows system route state without sending traffic or changing metrics"]
+    fn actual_system_ipv4_route_is_read_only() {
+        println!("{:?}", observe_system_ipv4_route());
+    }
 
     fn target(index: u8) -> RouteTarget {
         RouteTarget {
@@ -465,6 +638,52 @@ mod tests {
             .update_routes(Some((wifi, ethernet)), &mut table)
             .unwrap());
         assert!(table.writes.is_empty());
+    }
+
+    #[test]
+    fn verifies_readback_and_does_not_report_denied_or_ineffective_writes_as_success() {
+        struct TestWrite {
+            inner: MemoryTable,
+            denied: bool,
+        }
+        impl RouteTable for TestWrite {
+            fn find(&self, target: RouteTarget) -> io::Result<Option<RoutedInterface>> {
+                self.inner.find(target)
+            }
+
+            fn set_metric(&mut self, _: DefaultRoute, _: u32) -> io::Result<bool> {
+                if self.denied {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(true)
+            }
+        }
+
+        let (wifi, ethernet) = (target(12), target(20));
+        let mut routes = TestWrite {
+            inner: table(wifi, ethernet),
+            denied: true,
+        };
+        assert_eq!(
+            pair_has_lower_metric(&routes, wifi, ethernet).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            pair_has_lower_metric(&routes, ethernet, wifi).unwrap(),
+            Some(true)
+        );
+        let pair = Some((wifi, ethernet));
+        let mut preference = RoutePreference::default();
+        assert_eq!(
+            preference
+                .update_routes(pair, &mut routes)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert!(preference.state.is_none());
+        routes.denied = false;
+        assert!(!preference.update_routes(pair, &mut routes).unwrap());
     }
 
     #[test]

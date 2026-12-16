@@ -312,7 +312,7 @@ mod tests {
         let notices = view.recovery();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].secondary);
-        assert_eq!(notices[0].network, "第二个网络（Wi-Fi）");
+        assert_eq!(notices[0].network, "守护网络 2（Wi-Fi）");
 
         view.generation.store(11, Ordering::SeqCst);
         view.set_recovery(Role::Secondary, 10, Some(issue));

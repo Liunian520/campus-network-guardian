@@ -1535,17 +1535,30 @@ fn run_download_with_options(
     let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
     let mut last_err = String::from("所有线路均不可用");
 
-    for candidate in &ranked {
+    let can_resume = |candidate: &RouteCandidate| {
+        candidate
+            .total
+            .is_some_and(|total| candidate.supports_range && total >= resume_threshold)
+    };
+    // Try all ranked routes first so a healthy mirror can reuse existing chunks.
+    // A small range probe may succeed even if the server rejects actual chunks.
+    let attempts = ranked.iter().map(|route| (route, false)).chain(
+        ranked
+            .iter()
+            .filter(|route| can_resume(route))
+            .map(|route| (route, true)),
+    );
+    for (candidate, force_stream) in attempts {
         if cancel.load(Ordering::Acquire) {
             let _ = fs::remove_file(&resume_part_path);
             let _ = fs::remove_file(&resume_meta_path);
             return None;
         }
-        let resumable = candidate
-            .total
-            .is_some_and(|total| candidate.supports_range && total >= resume_threshold);
+        let resumable = !force_stream && can_resume(candidate);
         let threads = match candidate.total {
-            Some(total) if candidate.supports_range && total >= RANGE_THRESHOLD => {
+            Some(total)
+                if !force_stream && candidate.supports_range && total >= RANGE_THRESHOLD =>
+            {
                 if total >= FOUR_THREAD_THRESHOLD || resumable {
                     4
                 } else {
@@ -1555,6 +1568,16 @@ fn run_download_with_options(
             _ => 1,
         };
 
+        if force_stream {
+            let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.generation == gen_id && mgr.active {
+                mgr.status = format!("{} 分段失败，切换单线程重试…", candidate.label);
+                mgr.progress_permille = None;
+                mgr.last_speed_at = None;
+                mgr.last_speed_bytes = 0;
+                mgr.speed_bps = 0;
+            }
+        }
         let result = if resumable {
             let total = candidate.total.unwrap();
             download_resumable_chunks(
@@ -1976,6 +1999,42 @@ mod tests {
     }
 
     #[test]
+    fn resumable_download_falls_back_to_single_stream_when_ranges_fail() {
+        const CHUNK: u64 = 128 * 1024;
+        let payload: Vec<_> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
+        let full_requests = AtomicU64::new(0);
+        let transport = MockTransport(|_url: &Url, range: Option<(u64, u64)>, _direct: bool| {
+            match range {
+                Some((0, end)) if end == PROBE_BYTES - 1 => {}
+                Some(_) => return Err(io::Error::other("range segment rejected")),
+                None => {
+                    full_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(ok_response(
+                &payload,
+                range,
+                Some("application/octet-stream"),
+            ))
+        });
+        let parsed = parse_github_url(
+            "https://release-assets.githubusercontent.com/321?response-content-disposition=attachment%3B%20filename%3Dlarge.bin",
+        )
+        .unwrap();
+        let dir = temp_dir("resume-stream-fallback");
+        let cancel = AtomicBool::new(false);
+        let saved =
+            run_download_with_options(&parsed, &dir, &transport, 902, &cancel, 256 * 1024, CHUNK);
+        let actual = saved.as_ref().map(|path| fs::read(path).unwrap());
+        let entries = fs::read_dir(&dir).unwrap().count();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(full_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(actual.as_ref(), Some(&payload));
+        assert_eq!(entries, 1, "only the finished file should remain");
+    }
+
+    #[test]
     fn cancellation_removes_part_file() {
         let payload = vec![7u8; 2 * 1024 * 1024];
         let payload_ref = &payload;
@@ -2118,12 +2177,10 @@ mod tests {
                 if url.host != "gh-proxy.com" {
                     return Err(io::Error::other("mirror unavailable in phase 1"));
                 }
-                if let Some((start, end)) = range {
+                match range {
                     // Probe uses (0, 65535); chunks start at 0, 128K, 256K, 384K...
-                    if start >= 3 * CHUNK {
-                        return Err(io::Error::other("simulated disconnect"));
-                    }
-                    let _ = end;
+                    Some((start, _)) if start < 3 * CHUNK => {}
+                    _ => return Err(io::Error::other("simulated disconnect")),
                 }
                 Ok(ok_response(
                     payload_ref1,
@@ -2261,10 +2318,9 @@ mod tests {
                 if url.host != "gh-proxy.com" {
                     return Err(io::Error::other("unavailable"));
                 }
-                if let Some((start, _)) = range {
-                    if start >= CHUNK {
-                        return Err(io::Error::other("cut mid-download"));
-                    }
+                match range {
+                    Some((start, _)) if start < CHUNK => {}
+                    _ => return Err(io::Error::other("cut mid-download")),
                 }
                 Ok(ok_response(
                     old_ref,
@@ -2339,10 +2395,9 @@ mod tests {
                 if url.host != "gh-proxy.com" {
                     return Err(io::Error::other("unavailable"));
                 }
-                if let Some((start, _)) = range {
-                    if start >= CHUNK {
-                        return Err(io::Error::other("cut mid-download"));
-                    }
+                match range {
+                    Some((start, _)) if start < CHUNK => {}
+                    _ => return Err(io::Error::other("cut mid-download")),
                 }
                 Ok(ok_response(
                     old_ref3,

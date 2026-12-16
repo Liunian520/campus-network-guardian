@@ -29,8 +29,8 @@ impl Role {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Primary => "主网络",
-            Self::Secondary => "第二个网络",
+            Self::Primary => "守护网络 1",
+            Self::Secondary => "守护网络 2",
         }
     }
 }
@@ -454,8 +454,8 @@ mod tests {
         diagnostics.update(Role::Secondary, Update::External(External::PortalRedirect));
 
         let report = diagnostics.report();
-        assert!(report.contains("主网络（Wi-Fi） · IPv4 外网：可达"));
-        assert!(report.contains("第二个网络（Wi-Fi） · IPv4 外网：返回校园网认证页"));
+        assert!(report.contains("守护网络 1（Wi-Fi） · IPv4 外网：可达"));
+        assert!(report.contains("守护网络 2（Wi-Fi） · IPv4 外网：返回校园网认证页"));
     }
 
     #[test]

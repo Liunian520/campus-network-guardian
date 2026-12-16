@@ -404,10 +404,10 @@ mod tests {
         let (only_wifi, _) = super::overview_network_text(&settings, std::slice::from_ref(&wifi));
         assert_eq!(
             only_wifi,
-            "主网络　Wi-Fi / WHUT-ISP\r\n第二个网络　已保存，当前不可用"
+            "守护网络 1　Wi-Fi / WHUT-ISP\r\n守护网络 2　已保存，当前不可用"
         );
         let (both, _) = super::overview_network_text(&settings, &[wifi, ethernet]);
-        assert_eq!(both, "主网络　Wi-Fi / WHUT-ISP\r\n第二个网络　以太网");
+        assert_eq!(both, "守护网络 1　Wi-Fi / WHUT-ISP\r\n守护网络 2　以太网");
     }
 
     #[test]
@@ -982,7 +982,7 @@ fn overview_network_text(settings: &Settings, adapters: &[Adapter]) -> (String, 
     } else {
         let secondary = name(&settings.secondary_adapter_id).unwrap_or(UNAVAILABLE);
         (
-            format!("主网络　{primary}\r\n第二个网络　{secondary}"),
+            format!("守护网络 1　{primary}\r\n守护网络 2　{secondary}"),
             "仅在匹配所选网络时执行认证".into(),
         )
     }
@@ -993,10 +993,10 @@ fn adapter_options(
     draft: [&str; 2],
 ) -> Vec<Adapter> {
     for (id, label) in [
-        (saved.adapter_id.as_str(), "已保存的主网络"),
-        (saved.secondary_adapter_id.as_str(), "已保存的第二个网络"),
-        (draft[0], "待保存的主网络"),
-        (draft[1], "待保存的第二个网络"),
+        (saved.adapter_id.as_str(), "已保存的守护网络 1"),
+        (saved.secondary_adapter_id.as_str(), "已保存的守护网络 2"),
+        (draft[0], "待保存的守护网络 1"),
+        (draft[1], "待保存的守护网络 2"),
     ] {
         if !id.is_empty() && !connected.iter().any(|adapter| adapter.id == id) {
             connected.push(Adapter {
@@ -1984,6 +1984,8 @@ mod win {
         last_tray_tip: RefCell<String>,
         overview_badges: RefCell<[LinkBadge; 2]>,
         last_exit_latencies: Cell<(Option<u64>, Option<u64>)>,
+        system_route_source: fn() -> String,
+        last_system_route: RefCell<String>,
     }
     fn invalidate_inflight(app: &App) -> Result<(), String> {
         let _guard = app.gate.lock().map_err(|_| "网络操作锁异常".to_string())?;
@@ -2430,7 +2432,7 @@ mod win {
             dc,
             if placeholder {
                 if GetDlgCtrlID(h) as usize == C_SECONDARY_ADAPTER {
-                    "不守护第二个网络"
+                    "不守护第二个守护网络"
                 } else {
                     "选择校园网络"
                 }
@@ -3182,7 +3184,12 @@ mod win {
             let optional = id == C_SECONDARY_ADAPTER;
             SendMessageW(combo, 0x14b, 0, 0);
             if optional {
-                SendMessageW(combo, 0x143, 0, wide("不守护第二个网络").as_ptr() as isize);
+                SendMessageW(
+                    combo,
+                    0x143,
+                    0,
+                    wide("不守护第二个守护网络").as_ptr() as isize,
+                );
             }
             for adapter in &adapters {
                 SendMessageW(combo, 0x143, 0, wide(&adapter.name).as_ptr() as isize);
@@ -3229,21 +3236,24 @@ mod win {
         } else {
             SelectObject(dc, UI_FONT)
         };
-        let detail = [(C_ADAPTER, "主网络"), (C_SECONDARY_ADAPTER, "第二个网络")]
-            .into_iter()
-            .filter_map(|(id, label)| {
-                let adapter = chosen_adapter(h, id, &adapters)?;
-                let caption = adapter_caption(&adapter.name);
-                (dc == 0
-                    || single_line_width(dc, caption)
-                        > scale_for_dpi(
-                            (PANEL_WIDTH.content_span(ADAPTER_COMBO_WIDTH) - 30).max(1),
-                            UI_DPI,
-                        ))
-                .then(|| format!("{label}　{}", adapter.name))
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n");
+        let detail = [
+            (C_ADAPTER, "守护网络 1"),
+            (C_SECONDARY_ADAPTER, "守护网络 2"),
+        ]
+        .into_iter()
+        .filter_map(|(id, label)| {
+            let adapter = chosen_adapter(h, id, &adapters)?;
+            let caption = adapter_caption(&adapter.name);
+            (dc == 0
+                || single_line_width(dc, caption)
+                    > scale_for_dpi(
+                        (PANEL_WIDTH.content_span(ADAPTER_COMBO_WIDTH) - 30).max(1),
+                        UI_DPI,
+                    ))
+            .then(|| format!("{label}　{}", adapter.name))
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n");
         drop(adapters);
         if dc != 0 {
             SelectObject(dc, old_font);
@@ -3260,11 +3270,29 @@ mod win {
         layout_controls(h);
         configure_scroll(h);
     }
-    unsafe fn update_overview(h: Handle) {
-        if ACTIVE_PAGE != PAGE_OVERVIEW {
-            return;
+    unsafe fn refresh_system_route(h: Handle) {
+        if ACTIVE_PAGE == PAGE_OVERVIEW && IsWindowVisible(h) != 0 {
+            if let Some(app) = app() {
+                let route = (app.system_route_source)();
+                let changed = *app.last_system_route.borrow() != route;
+                if changed {
+                    update_overview_with_route(h, &route);
+                }
+            }
         }
+    }
+
+    unsafe fn update_overview(h: Handle) {
+        if ACTIVE_PAGE == PAGE_OVERVIEW {
+            if let Some(app) = app() {
+                update_overview_with_route(h, &(app.system_route_source)());
+            }
+        }
+    }
+
+    unsafe fn update_overview_with_route(h: Handle, system_route: &str) {
         if let Some(app) = app() {
+            app.last_system_route.replace(system_route.to_owned());
             let status = app
                 .status
                 .lock()
@@ -3289,7 +3317,7 @@ mod win {
                 wide(if dual {
                     "已选校园网络"
                 } else {
-                    "当前校园网络"
+                    "已选守护网络"
                 })
                 .as_ptr(),
             );
@@ -3297,6 +3325,7 @@ mod win {
                 GetDlgItem(h, C_NETWORK_VALUE as i32),
                 wide(&network_display_text(h, &network, UI_FONT, 496)).as_ptr(),
             );
+            let detail = format!("{system_route}\r\n{detail}");
             SetWindowTextW(GetDlgItem(h, C_NETWORK_DESC as i32), wide(&detail).as_ptr());
             update_overview_layout(h);
             InvalidateRect(h, null(), 1);
@@ -3622,7 +3651,7 @@ mod win {
     }
 
     fn unapplied_route_message(reason: &str) -> String {
-        format!("设置已保存。{reason}\r\n无线优先、有线兜底尚未应用。")
+        format!("设置已保存。{reason}\r\n本次没有确认权重调整结果，请查看系统主网络。")
     }
 
     unsafe fn set_save_controls_enabled(h: Handle, enabled: bool) {
@@ -3669,7 +3698,10 @@ mod win {
             }
             Ok(RouteAuthorization::NextSignIn) => {
                 set_save_controls_enabled(h, true);
-                show_save_notice(h, "设置已保存。登录选路已登记，下次登录 Windows 后生效。");
+                show_save_notice(
+                    h,
+                    "设置已保存。下次登录 Windows 后由选路组件尝试调整；结果以系统主网络为准。",
+                );
                 false
             }
             Err(reason) => {
@@ -3707,7 +3739,7 @@ mod win {
                     ("请选择当前连接校园网的网卡。", C_ADAPTER)
                 } else if id == secondary_id {
                     (
-                        "主网络和第二个网络选择了同一张网卡。请选择另一张网卡，或取消第二个网络。",
+                        "两个守护网络选择了同一张网卡。请选择另一张网卡，或取消第二个守护网络。",
                         C_SECONDARY_ADAPTER,
                     )
                 } else if username.trim().is_empty() {
@@ -3810,7 +3842,7 @@ mod win {
                     let notice = match route_save {
                         RouteSave::Authorize => match begin_route_elevation(h, app) {
                             Ok(()) => {
-                                "设置已保存。请在 Windows 授权窗口中允许应用无线优先、有线兜底。"
+                                "设置已保存。自动改权重需要 Windows 管理员授权；当前是否生效请看系统主网络。"
                                     .into()
                             }
                             Err(reason) => unapplied_route_message(reason),
@@ -5587,6 +5619,7 @@ mod win {
                         }
                     }
                     refresh_status();
+                    refresh_system_route(h);
                     refresh_cf(h);
                     refresh_update_card(h);
                     if ACTIVE_PAGE == PAGE_DIAGNOSTICS && IsWindowVisible(h) != 0 {
@@ -5954,6 +5987,7 @@ mod win {
         analytics: UiAnalytics,
         diagnostics: UiDiagnostics,
         request_route_elevation: fn(Handle) -> RouteElevationResult,
+        system_route_source: fn() -> String,
     ) -> Result<(), String> {
         unsafe {
             SetProcessDPIAware();
@@ -6541,10 +6575,10 @@ mod win {
                 C_HINT_NETWORK,
             );
             for (x, label, label_id, combo_id) in [
-                (212, "主网络", C_LABEL_ADAPTER, C_ADAPTER),
+                (212, "守护网络 1", C_LABEL_ADAPTER, C_ADAPTER),
                 (
                     476,
-                    "第二个网络（可选）",
+                    "守护网络 2（可选）",
                     C_LABEL_SECONDARY_ADAPTER,
                     C_SECONDARY_ADAPTER,
                 ),
@@ -6811,6 +6845,8 @@ mod win {
                     },
                 ]),
                 last_exit_latencies: Cell::new((None, None)),
+                system_route_source,
+                last_system_route: RefCell::new(String::new()),
             });
             APP = &*state;
             SetWindowTextW(

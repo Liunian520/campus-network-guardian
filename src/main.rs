@@ -17,7 +17,10 @@ use campus_network_guardian::{
     network,
     portal::{DialState, PortalClient, PortalError, PortalStatus},
     route_owner::RouteOwner,
-    routing::{RoutePreference, RouteTarget},
+    routing::{
+        observe_system_ipv4_route, preferred_metric_is_lower, RoutePreference, RouteTarget,
+        SystemIpv4Route,
+    },
     wifi_mac,
 };
 use connectivity_diagnostics::ConnectionDiagnostics;
@@ -965,6 +968,20 @@ impl RouteAccess {
     }
 }
 
+fn system_ipv4_route_text() -> String {
+    match observe_system_ipv4_route() {
+        SystemIpv4Route::Default { interface, metric } => match metric {
+            Some(total) => format!("系统主网络（IPv4）：{interface} · 总权重 {total}"),
+            None => format!("系统主网络（IPv4）：{interface} · 权重未确认"),
+        },
+        SystemIpv4Route::DestinationSpecific => {
+            "系统 IPv4 选路：按目的地址，不能确认单一主网络".into()
+        }
+        SystemIpv4Route::NoRoute => "系统 IPv4 选路：未找到外网路由".into(),
+        SystemIpv4Route::Unconfirmed => "系统 IPv4 选路：暂时无法确认".into(),
+    }
+}
+
 fn apply_campus_route_preference(
     routing: &mut RoutePreference,
     networks: &[GuardedNetwork],
@@ -977,16 +994,6 @@ fn apply_campus_route_preference(
         (Some(isp), Some(ethernet)) => Some((isp, ethernet)),
         _ => None,
     };
-    if access != RouteAccess::Owner {
-        return targets.and_then(|_| match access {
-            RouteAccess::NeedsAdmin => Some("自动切换需以管理员身份运行"),
-            RouteAccess::CanEnroll => Some("保存认证设置并授权一次，启用登录选路"),
-            RouteAccess::Enrolled => Some("检测到已登记的登录选路组件"),
-            RouteAccess::InUse => Some("已由另一守护进程管理路由"),
-            RouteAccess::Unavailable => Some("暂时无法获取路由管理权限"),
-            RouteAccess::Owner => None,
-        });
-    }
     let (selection, preferred, lone_connection) = if let Some((isp, ethernet)) = targets {
         let wifi_target = isp.route_target();
         let ethernet_target = ethernet.route_target();
@@ -997,11 +1004,11 @@ fn apply_campus_route_preference(
         let (selection, preferred) = match role {
             Some(RouteRole::Isp) => (
                 wifi_target.zip(ethernet_target),
-                Some("校园网 IPv4 首选 WHUT-ISP"),
+                Some("校园线路权重：WHUT-ISP 优先"),
             ),
             Some(RouteRole::Ethernet) => (
                 ethernet_target.zip(wifi_target),
-                Some("校园网 IPv4 由以太网兜底"),
+                Some("校园线路权重：以太网优先"),
             ),
             None => (None, None),
         };
@@ -1014,16 +1021,39 @@ fn apply_campus_route_preference(
     } else {
         (None, None, None)
     };
+    if access != RouteAccess::Owner {
+        targets?;
+        if let Some((first, second)) = selection {
+            if matches!(preferred_metric_is_lower(first, second), Ok(Some(true))) {
+                return preferred;
+            }
+        }
+        return match access {
+            RouteAccess::NeedsAdmin if selection.is_some() => {
+                Some("写入 IPv4 路由权重需要 Windows 管理员授权；当前未修改")
+            }
+            RouteAccess::NeedsAdmin => Some("守护未获自动改权重授权；当前沿用系统路由"),
+            RouteAccess::CanEnroll => Some("可授权登录选路；当前沿用系统路由"),
+            RouteAccess::Enrolled => Some("登录选路可能已登记；是否生效以系统路由为准"),
+            RouteAccess::InUse => Some("另一守护进程持有选路权限；是否生效以系统路由为准"),
+            RouteAccess::Unavailable => Some("暂时无法获取路由管理权限；当前未修改"),
+            RouteAccess::Owner => None,
+        };
+    }
     match routing.update(selection) {
         Ok(true) => preferred,
         Ok(false) if targets.is_none() => None,
         Ok(false) if lone_connection.is_some() => lone_connection,
         Ok(false) if preferred.is_some() => Some("沿用 Windows 当前路由"),
         Ok(false) => Some("等待校园网认证状态"),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            Some("需要以管理员身份运行才能自动切换")
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_ELEVATION_REQUIRED as i32) =>
+        {
+            Some("Windows 拒绝调整 IPv4 路由权重；请以实际系统路由为准")
         }
-        Err(_) => Some("暂时无法调整路由"),
+        Err(_) => Some("暂时无法确认路由权重调整结果"),
     }
 }
 
@@ -1042,7 +1072,7 @@ fn display_networks(
             ) {
                 (true, false) => ("Wi-Fi", "以太网"),
                 (false, true) => ("以太网", "Wi-Fi"),
-                _ => ("主网络", "第二个网络"),
+                _ => ("守护网络 1", "守护网络 2"),
             };
             let mut message = format!(
                 "{}：{}\r\n{}：{}",
@@ -1363,6 +1393,7 @@ fn main() {
             check_external: Box::new(move || diagnostics.check_external()),
         },
         route_elevation::request,
+        system_ipv4_route_text,
     );
     restore_cf();
     // Restore temporary routing as the UI exits, even when a portal GET is
