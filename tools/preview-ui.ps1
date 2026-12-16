@@ -70,11 +70,22 @@ mod cf {
     use std::sync::atomic::{AtomicBool, Ordering};
     static CF_ON: AtomicBool = AtomicBool::new(true);
     static GH_ON: AtomicBool = AtomicBool::new(true);
+    static RACE_UPSTREAM: AtomicBool = AtomicBool::new(false);
+    static CF_ANYCAST_POOL: AtomicBool = AtomicBool::new(false);
     pub fn enabled()->bool { std::env::var_os("CAMPUS_UI_PREVIEW_CF").is_some() }
     pub fn poll()->Result<(),String> { Ok(()) }
     pub fn count()->usize { 0 }
     pub fn scope()->(bool,bool) { (CF_ON.load(Ordering::Relaxed), GH_ON.load(Ordering::Relaxed)) }
     pub fn set_scope(cf:bool, gh:bool)->Result<(),String> { CF_ON.store(cf, Ordering::Relaxed); GH_ON.store(gh, Ordering::Relaxed); Ok(()) }
+    pub fn race_upstream()->bool { RACE_UPSTREAM.load(Ordering::Relaxed) }
+    pub fn set_race_upstream(on:bool) { RACE_UPSTREAM.store(on, Ordering::Relaxed); }
+    pub fn cf_anycast_pool()->bool { CF_ANYCAST_POOL.load(Ordering::Relaxed) }
+    pub fn set_cf_anycast_pool(on:bool) { CF_ANYCAST_POOL.store(on, Ordering::Relaxed); }
+    pub fn exit_latencies()->(Option<u64>,Option<u64>) {
+        if enabled() { (Some(24), Some(18)) } else { (None, None) }
+    }
+    pub fn refresh()->Result<(),String> { Ok(()) }
+    pub fn refreshing()->bool { false }
     pub fn report()->[String;6] {
         if enabled(){return ["优选已生效".into(),"+38.6%".into(),"优选 121 次（CF 89 · GH 32） · 换 IP 42 · 回退 3 · 失败 1".into(),
             "本次建连提速 44.2%（节省 38 ms）".into(),"首选线路 86 ms   →   选中线路 48 ms".into(),
@@ -86,13 +97,31 @@ mod cf {
 }
 mod github_dl {
     use std::path::PathBuf;
-    pub struct Snapshot { pub active: bool, pub status: String, pub detail: String, pub saved_path: Option<PathBuf> }
+    pub struct Snapshot {
+        pub active: bool,
+        pub status: String,
+        pub detail: String,
+        pub saved_path: Option<PathBuf>,
+        pub progress_permille: Option<u16>,
+        pub completed_seq: u64,
+        pub completed_name: Option<String>,
+    }
     pub fn snapshot()->Snapshot {
-        Snapshot { active: false, status: "就绪 · 文件将保存到「下载」目录。".into(), detail: "粘贴链接后可直接多线程下载，或一键复制镜像链接 / git clone 命令。".into(), saved_path: None }
+        let cf_preview = std::env::var_os("CAMPUS_UI_PREVIEW_CF").is_some();
+        Snapshot {
+            active: cf_preview,
+            status: if cf_preview { "正在下载 62.0% · 12.4 MB/s".into() } else { "就绪 · 文件将保存到「下载」目录。".into() },
+            detail: if cf_preview { "线路：gh-proxy.org · 4 线程 · 19.8 MB / 32.0 MB".into() } else { "粘贴链接后可直接多线程下载，或一键复制镜像链接 / git clone 命令。".into() },
+            saved_path: None,
+            progress_permille: if cf_preview { Some(620) } else { None },
+            completed_seq: 0,
+            completed_name: None,
+        }
     }
     pub fn start(_:&str)->Result<(),String> { Ok(()) }
     pub fn cancel() {}
     pub fn set_notice(_:&str, _:&str) {}
+    pub fn extract_github_url(_:&str)->Option<(String,String)> { None }
     pub fn accelerated_command(u:&str)->Result<(String,String),String> { Ok((u.into(), "已复制".into())) }
     pub fn downloads_dir()->Result<PathBuf,String> { Ok(PathBuf::from(".")) }
 }
@@ -453,7 +482,7 @@ function Test-PreviewNavigation([IntPtr]$Window) {
         $content = switch ($navigationPage) {
             'overview' { 110,201,203 }
             'diagnostics' { 207,142,143 }
-            'cf' { 208,162,163,166,209,210,211 }
+            'cf' { 208,213,162,163,169,170,166,209,212,210,211 }
             'settings' { 101,135,102,103,104,105,106,107,138 }
         }
         $shown = @(303,304,305,306,148,151 | Where-Object {

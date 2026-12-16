@@ -1,20 +1,62 @@
 use super::*;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    path::PathBuf,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::GlobalFree,
     Networking::WinInet::*,
     Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
+    Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
 };
 
+static DESIRED_ENABLED: AtomicBool = AtomicBool::new(true);
 static REPLACED: AtomicBool = AtomicBool::new(false);
 static SCOPE_CF: AtomicBool = AtomicBool::new(true);
 static SCOPE_GITHUB: AtomicBool = AtomicBool::new(true);
+static RACE_UPSTREAM: AtomicBool = AtomicBool::new(false);
+static CF_ANYCAST_POOL: AtomicBool = AtomicBool::new(false);
 static CURRENT: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 type Result<T> = std::result::Result<T, String>;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Prefs {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    cf_on: bool,
+    #[serde(default = "default_true")]
+    github_on: bool,
+    #[serde(default)]
+    race_upstream: bool,
+    #[serde(default)]
+    cf_anycast_pool: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cf_on: true,
+            github_on: true,
+            race_upstream: false,
+            cf_anycast_pool: false,
+        }
+    }
+}
+
+impl Prefs {
+    fn should_auto_start(self) -> bool {
+        self.enabled && (self.cf_on || self.github_on)
+    }
+}
 
 pub fn enabled() -> bool {
     CURRENT.lock().unwrap().is_some()
@@ -25,6 +67,27 @@ pub fn scope() -> (bool, bool) {
         SCOPE_GITHUB.load(Ordering::Relaxed),
     )
 }
+pub fn race_upstream() -> bool {
+    RACE_UPSTREAM.load(Ordering::Relaxed)
+}
+pub fn set_race_upstream(enabled: bool) {
+    RACE_UPSTREAM.store(enabled, Ordering::Relaxed);
+    persist_prefs();
+}
+pub fn cf_anycast_pool() -> bool {
+    CF_ANYCAST_POOL.load(Ordering::Relaxed)
+}
+pub fn set_cf_anycast_pool(enabled: bool) {
+    CF_ANYCAST_POOL.store(enabled, Ordering::Relaxed);
+    persist_prefs();
+}
+pub fn exit_latencies() -> (Option<u64>, Option<u64>) {
+    CURRENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or((None, None), |s| s.planner.lock().unwrap().exit_latencies())
+}
 pub fn set_scope(cf_on: bool, github_on: bool) -> Result<()> {
     SCOPE_CF.store(cf_on, Ordering::Relaxed);
     SCOPE_GITHUB.store(github_on, Ordering::Relaxed);
@@ -33,27 +96,82 @@ pub fn set_scope(cf_on: bool, github_on: bool) -> Result<()> {
         guard.as_ref().map(|s| (s.cf_on, s.github_on))
     };
     let Some((prev_cf, prev_gh)) = current else {
+        if !cf_on && !github_on {
+            DESIRED_ENABLED.store(false, Ordering::Relaxed);
+        }
+        persist_prefs();
         return Ok(());
     };
     if prev_cf == cf_on && prev_gh == github_on {
+        persist_prefs();
         return Ok(());
     }
     if !cf_on && !github_on {
-        restore()
+        restore()?;
+        DESIRED_ENABLED.store(false, Ordering::Relaxed);
+        persist_prefs();
+        Ok(())
     } else {
         restore()?;
-        start(cf_on, github_on)
+        let res = start(cf_on, github_on);
+        persist_prefs();
+        res
     }
+}
+pub fn refreshing() -> bool {
+    CURRENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.refreshing.load(Ordering::Relaxed))
+}
+pub fn refresh() -> Result<()> {
+    let Some(service) = CURRENT.lock().unwrap().clone() else {
+        return Err("请先开启网络优选，再执行刷新测速。".into());
+    };
+    if service.refreshing.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let worker_svc = Arc::clone(&service);
+    thread::Builder::new()
+        .name("cf-refresh".into())
+        .spawn(move || {
+            worker_svc.run_manual_refresh();
+        })
+        .map_err(|e| {
+            service.refreshing.store(false, Ordering::Release);
+            format!("无法启动测速任务：{e}")
+        })?;
+    Ok(())
 }
 pub fn report() -> [String; 6] {
     let (cf_on, gh_on) = scope();
     let guard = CURRENT.lock().unwrap();
     if let Some(s) = guard.as_ref() {
-        s.results.lock().unwrap().display(
-            s.unresolved.load(Ordering::Relaxed),
-            s.cf_on,
-            s.github_on,
-        )
+        let (done, mut lines) = {
+            let results = s.results.lock().unwrap();
+            (
+                results.completed(),
+                results.display(s.unresolved.load(Ordering::Relaxed), s.cf_on, s.github_on),
+            )
+        };
+        if s.refreshing.load(Ordering::Relaxed) {
+            let note = "正在刷新 DNS 与候选线路测速…";
+            if done == 0 {
+                lines[2] = note.into();
+            } else {
+                lines[2] = format!("{}\r\n{note}", lines[2]);
+            }
+        } else if let Some((at, summary)) = s.last_refresh.lock().unwrap().as_ref() {
+            if at.elapsed() < Duration::from_secs(20) {
+                if done == 0 {
+                    lines[2] = summary.clone();
+                } else {
+                    lines[2] = format!("{}\r\n{summary}", lines[2]);
+                }
+            }
+        }
+        lines
     } else {
         report::off(REPLACED.load(Ordering::Relaxed), cf_on, gh_on)
     }
@@ -70,6 +188,77 @@ fn marker() -> Result<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("CampusNetworkGuardian/cf-session.json"))
         .ok_or("无法定位本地配置目录".into())
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(|p| PathBuf::from(p).join("CampusNetworkGuardian/cf-prefs.json"))
+}
+
+fn load_prefs_from(path: &Path) -> Prefs {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_prefs_to(path: &Path, prefs: Prefs) -> Result<()> {
+    let parent = path.parent().ok_or("配置目录无效")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let data = serde_json::to_vec(&prefs).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, data).map_err(|e| e.to_string())?;
+    let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        let err = io::Error::last_os_error();
+        let _ = fs::remove_file(&temp);
+        return Err(format!("无法保存网络优选偏好，{err}"));
+    }
+    Ok(())
+}
+
+fn current_prefs() -> Prefs {
+    Prefs {
+        enabled: DESIRED_ENABLED.load(Ordering::Relaxed),
+        cf_on: SCOPE_CF.load(Ordering::Relaxed),
+        github_on: SCOPE_GITHUB.load(Ordering::Relaxed),
+        race_upstream: RACE_UPSTREAM.load(Ordering::Relaxed),
+        cf_anycast_pool: CF_ANYCAST_POOL.load(Ordering::Relaxed),
+    }
+}
+
+fn persist_prefs() {
+    let prefs = current_prefs();
+    #[cfg(not(test))]
+    if let Some(path) = prefs_path() {
+        let _ = save_prefs_to(&path, prefs);
+    }
+    #[cfg(test)]
+    let _ = prefs;
+}
+
+pub fn startup() {
+    let prefs = prefs_path()
+        .map(|p| load_prefs_from(&p))
+        .unwrap_or_default();
+    DESIRED_ENABLED.store(prefs.enabled, Ordering::Relaxed);
+    SCOPE_CF.store(prefs.cf_on, Ordering::Relaxed);
+    SCOPE_GITHUB.store(prefs.github_on, Ordering::Relaxed);
+    RACE_UPSTREAM.store(prefs.race_upstream, Ordering::Relaxed);
+    CF_ANYCAST_POOL.store(prefs.cf_anycast_pool, Ordering::Relaxed);
+    if prefs.should_auto_start() {
+        // Silently skip if another PAC script already owns Windows proxy settings.
+        let _ = start(prefs.cf_on, prefs.github_on);
+    }
 }
 
 // Query the UI flags so a temporarily unsuccessful WPAD lookup does not lose auto-detect.
@@ -325,10 +514,16 @@ pub fn restore() -> Result<()> {
 
 pub fn toggle() -> Result<()> {
     if enabled() {
-        return restore();
+        restore()?;
+        DESIRED_ENABLED.store(false, Ordering::Relaxed);
+        persist_prefs();
+        return Ok(());
     }
     let (cf_on, gh_on) = scope();
-    start(cf_on, gh_on)
+    start(cf_on, gh_on)?;
+    DESIRED_ENABLED.store(true, Ordering::Relaxed);
+    persist_prefs();
+    Ok(())
 }
 
 fn start(cf_on: bool, github_on: bool) -> Result<()> {
@@ -453,6 +648,95 @@ mod tests {
         set_scope(true, true).unwrap();
         assert_eq!(scope(), (true, true));
         assert!(report()[2].contains("Cloudflare 与 GitHub"));
+    }
+
+    #[test]
+    fn prefs_default_when_missing_corrupt_or_partial() {
+        let dir =
+            std::env::temp_dir().join(format!("cng-prefs-test-{}-defaults", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert_eq!(load_prefs_from(&missing), Prefs::default());
+
+        let corrupt = dir.join("corrupt.json");
+        fs::write(&corrupt, b"{not valid json").unwrap();
+        assert_eq!(load_prefs_from(&corrupt), Prefs::default());
+
+        let empty_obj = dir.join("empty.json");
+        fs::write(&empty_obj, b"{}").unwrap();
+        assert_eq!(load_prefs_from(&empty_obj), Prefs::default());
+
+        let partial = dir.join("partial.json");
+        fs::write(&partial, br#"{"enabled":false}"#).unwrap();
+        assert_eq!(
+            load_prefs_from(&partial),
+            Prefs {
+                enabled: false,
+                cf_on: true,
+                github_on: true,
+                race_upstream: false,
+                cf_anycast_pool: false,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_round_trip_atomic_save_and_overwrite() {
+        let dir =
+            std::env::temp_dir().join(format!("cng-prefs-test-{}-roundtrip", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("cf-prefs.json");
+
+        let first = Prefs {
+            enabled: false,
+            cf_on: false,
+            github_on: true,
+            race_upstream: true,
+            cf_anycast_pool: true,
+        };
+        save_prefs_to(&path, first).unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(load_prefs_from(&path), first);
+
+        let second = Prefs {
+            enabled: true,
+            cf_on: true,
+            github_on: false,
+            race_upstream: false,
+            cf_anycast_pool: false,
+        };
+        save_prefs_to(&path, second).unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(load_prefs_from(&path), second);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_should_auto_start_matrix() {
+        for (enabled, cf_on, github_on, expected) in [
+            (true, true, true, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (true, false, false, false),
+            (false, true, true, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, false),
+        ] {
+            let prefs = Prefs {
+                enabled,
+                cf_on,
+                github_on,
+                race_upstream: false,
+                cf_anycast_pool: false,
+            };
+            assert_eq!(prefs.should_auto_start(), expected, "case {prefs:?}");
+        }
     }
 
     #[test]

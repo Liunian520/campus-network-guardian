@@ -1252,9 +1252,9 @@ fn main() {
         return;
     }
     restore_cf();
-    // Default-enable network optimization on startup; silently skip if another
-    // PAC script already owns Windows proxy settings.
-    let _ = cf::toggle();
+    // Restore saved network optimization preferences (default-enabled on first
+    // run); silently skip if another PAC script already owns Windows proxy settings.
+    cf::startup();
     let config = load_config();
     let mut initial = ui_settings(&config);
     // The installer can set Run before the first configuration exists. Reflect

@@ -303,6 +303,9 @@ type Entry = Arc<OnceLock<Answer>>;
 pub(super) struct Cache(Mutex<HashMap<(bool, String), Entry>>);
 
 impl Cache {
+    pub(super) fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
     pub(super) fn resolve(&self, host: &str) -> Option<Vec<SocketAddr>> {
         self.cached_with(false, host, lookup_cf)
     }
@@ -550,5 +553,25 @@ mod tests {
         assert_eq!(cache.cached("example.com", |_| panic!()), Some(vec![]));
         assert_eq!(cache.cached("other.net", |_| None), None);
         assert_eq!(cache.cached("router.lan", |_| panic!()), None);
+    }
+    #[test]
+    fn cache_clear_drops_entries_for_fresh_lookup() {
+        let cache = Cache::default();
+        let first: SocketAddr = "104.16.1.1:443".parse().unwrap();
+        let second: SocketAddr = "104.16.1.2:443".parse().unwrap();
+        assert_eq!(
+            cache.cached("refresh.cloudflare.com", |_| Some((vec![first], 60))),
+            Some(vec![first])
+        );
+        assert_eq!(
+            cache.peek_cached(false, "refresh.cloudflare.com"),
+            Some(Some(vec![first]))
+        );
+        cache.clear();
+        assert_eq!(cache.peek_cached(false, "refresh.cloudflare.com"), None);
+        assert_eq!(
+            cache.cached("refresh.cloudflare.com", |_| Some((vec![second], 60))),
+            Some(vec![second])
+        );
     }
 }

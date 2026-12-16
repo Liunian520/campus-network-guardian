@@ -57,3 +57,6 @@ jobs:
 
       - name: Check UI contrast
         run: python tools/check-ui-contrast.py
+
+      - name: Test Liunian App release sync script
+        run: python tools/test-sync-liunian-app.py

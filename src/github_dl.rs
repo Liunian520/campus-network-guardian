@@ -1,6 +1,9 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -9,6 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 
 const MAX_REDIRECTS: usize = 6;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -16,6 +20,8 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const PROBE_BYTES: u64 = 64 * 1024;
 const RANGE_THRESHOLD: u64 = 512 * 1024;
 const FOUR_THREAD_THRESHOLD: u64 = 4 * 1024 * 1024;
+const RESUME_THRESHOLD: u64 = 20 * 1024 * 1024;
+const RESUME_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MIRROR_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -54,6 +60,9 @@ pub struct Snapshot {
     pub status: String,
     pub detail: String,
     pub saved_path: Option<PathBuf>,
+    pub progress_permille: Option<u16>,
+    pub completed_seq: u64,
+    pub completed_name: Option<String>,
 }
 
 struct DownloadManager {
@@ -63,6 +72,9 @@ struct DownloadManager {
     status: String,
     detail: String,
     saved_path: Option<PathBuf>,
+    progress_permille: Option<u16>,
+    completed_seq: u64,
+    completed_name: Option<String>,
     last_speed_at: Option<Instant>,
     last_speed_bytes: u64,
     speed_bps: u64,
@@ -77,6 +89,9 @@ impl Default for DownloadManager {
             status: "就绪 · 文件将保存到「下载」目录。".into(),
             detail: "粘贴链接后可直接多线程下载，或一键复制镜像链接 / git clone 命令。".into(),
             saved_path: None,
+            progress_permille: None,
+            completed_seq: 0,
+            completed_name: None,
             last_speed_at: None,
             last_speed_bytes: 0,
             speed_bps: 0,
@@ -147,6 +162,9 @@ pub fn snapshot() -> Snapshot {
         status: mgr.status.clone(),
         detail: mgr.detail.clone(),
         saved_path: mgr.saved_path.clone(),
+        progress_permille: mgr.progress_permille,
+        completed_seq: mgr.completed_seq,
+        completed_name: mgr.completed_name.clone(),
     }
 }
 
@@ -164,6 +182,7 @@ pub fn cancel() {
         mgr.cancel.store(true, Ordering::Release);
         mgr.generation = mgr.generation.wrapping_add(1);
         mgr.active = false;
+        mgr.progress_permille = None;
         mgr.status = "已取消下载".into();
         mgr.detail = "已停止当前任务并清理临时文件。".into();
         mgr.last_speed_at = None;
@@ -209,6 +228,8 @@ pub fn start(raw_url: &str) -> Result<(), String> {
         mgr.status = "正在测速选择镜像与线路…".into();
         mgr.detail = format!("目标文件：{}", parsed.filename);
         mgr.saved_path = None;
+        mgr.progress_permille = None;
+        mgr.completed_name = None;
         mgr.last_speed_at = None;
         mgr.last_speed_bytes = 0;
         mgr.speed_bps = 0;
@@ -622,6 +643,35 @@ pub(crate) fn parse_github_url(input: &str) -> Result<ParsedUrl, String> {
     }
 }
 
+pub fn extract_github_url(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .get(..10)
+        .filter(|head| head.eq_ignore_ascii_case("git clone "))
+        .map(|_| &trimmed[10..])
+    {
+        for token in rest.split_whitespace() {
+            if token.starts_with('-') {
+                continue;
+            }
+            let candidate = strip_quotes(token);
+            if let Ok(parsed) = parse_github_url(candidate) {
+                return Some((candidate.to_string(), parsed.filename));
+            }
+        }
+        return None;
+    }
+    let first_line = trimmed
+        .lines()
+        .map(strip_quotes)
+        .find(|line| !line.is_empty())?;
+    let parsed = parse_github_url(first_line).ok()?;
+    Some((first_line.to_string(), parsed.filename))
+}
+
 #[derive(Clone, Debug)]
 struct RouteCandidate {
     label: &'static str,
@@ -963,6 +1013,7 @@ fn update_progress(
     };
     if let Some(t) = total.filter(|&v| v > 0) {
         let pct = ((received as f64 / t as f64) * 100.0).min(100.0);
+        mgr.progress_permille = Some(((received.saturating_mul(1000)) / t).min(1000) as u16);
         mgr.status = format!("正在下载 {pct:.1}%{speed}");
         mgr.detail = format!(
             "线路：{route_label} · {mode} · {} / {}",
@@ -970,11 +1021,327 @@ fn update_progress(
             format_bytes(t)
         );
     } else {
+        mgr.progress_permille = None;
         mgr.status = format!("正在下载 {}{speed}", format_bytes(received));
         mgr.detail = format!("线路：{route_label} · {mode}");
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ResumeMeta {
+    url: String,
+    total: u64,
+    chunk_size: u64,
+    completed: Vec<bool>,
+}
+
+fn resume_key(url: &Url) -> String {
+    let digest = Sha256::digest(url.as_https().as_bytes());
+    digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+fn chunk_bounds(idx: usize, chunk_size: u64, total: u64) -> (u64, u64) {
+    let start = idx as u64 * chunk_size;
+    let end = ((idx as u64 + 1) * chunk_size).min(total) - 1;
+    (start, end)
+}
+
+fn completed_bytes(meta: &ResumeMeta) -> u64 {
+    meta.completed
+        .iter()
+        .enumerate()
+        .filter(|(_, done)| **done)
+        .map(|(idx, _)| {
+            let (start, end) = chunk_bounds(idx, meta.chunk_size, meta.total);
+            end - start + 1
+        })
+        .sum()
+}
+
+fn inspect_resume_meta(
+    meta_path: &Path,
+    part_path: &Path,
+    expected_url: &str,
+) -> Option<ResumeMeta> {
+    let bytes = fs::read(meta_path).ok()?;
+    let meta: ResumeMeta = serde_json::from_slice(&bytes).ok()?;
+    if meta.url != expected_url
+        || meta.total == 0
+        || meta.total > MAX_DOWNLOAD_BYTES
+        || meta.chunk_size == 0
+    {
+        return None;
+    }
+    let expected_chunks = meta.total.div_ceil(meta.chunk_size);
+    if meta.completed.is_empty() || meta.completed.len() as u64 != expected_chunks {
+        return None;
+    }
+    let part_len = fs::metadata(part_path).ok()?.len();
+    if part_len != meta.total {
+        return None;
+    }
+    Some(meta)
+}
+
+fn save_resume_meta(meta_path: &Path, meta: &ResumeMeta) -> io::Result<()> {
+    let data = serde_json::to_vec(meta).map_err(|e| io::Error::other(e.to_string()))?;
+    let temp = meta_path.with_extension("json.tmp");
+    fs::write(&temp, data)?;
+    let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = meta_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if moved == 0 {
+        let err = io::Error::last_os_error();
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_range_chunk(
+    url: &Url,
+    mirror_host: Option<&str>,
+    route_label: &str,
+    threads: usize,
+    total: u64,
+    start: u64,
+    end: u64,
+    part_path: &Path,
+    transport: &impl Transport,
+    gen_id: u64,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    total_written: &AtomicU64,
+) -> io::Result<u64> {
+    let (mut response, _) = fetch(
+        transport,
+        url,
+        mirror_host,
+        Some((start, end)),
+        deadline,
+        cancel,
+    )?;
+    identity(&response)?;
+    if response.status != 206 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "不支持分段下载"));
+    }
+    let cr = response
+        .content_range
+        .as_deref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "缺少 Content-Range"))?;
+    let (r_start, r_end, r_total) = parse_content_range(cr, start, end)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "分段范围不匹配"))?;
+    if r_start != start || r_end != end || r_total != total {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "分段长度不一致"));
+    }
+    let expected = end - start + 1;
+    if response.content_length.is_some_and(|len| len != expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "分片长度与响应头不符",
+        ));
+    }
+    let mut file = OpenOptions::new().write(true).open(part_path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut seg_written = 0u64;
+    while seg_written < expected {
+        if cancel.load(Ordering::Acquire) {
+            total_written.fetch_sub(seg_written, Ordering::Relaxed);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+        }
+        if let Err(e) = remaining(deadline) {
+            total_written.fetch_sub(seg_written, Ordering::Relaxed);
+            return Err(e);
+        }
+        let n = match response.reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                total_written.fetch_sub(seg_written, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let next_total = seg_written + n as u64;
+        if next_total > expected {
+            total_written.fetch_sub(seg_written, Ordering::Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "分片数据超出预期长度",
+            ));
+        }
+        if let Err(e) = file.write_all(&buf[..n]) {
+            total_written.fetch_sub(seg_written, Ordering::Relaxed);
+            return Err(e);
+        }
+        seg_written = next_total;
+        let overall = total_written.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        update_progress(gen_id, route_label, threads, overall, Some(total));
+    }
+    if seg_written != expected {
+        total_written.fetch_sub(seg_written, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "分片下载提前结束",
+        ));
+    }
+    file.flush()?;
+    Ok(seg_written)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_resumable_chunks(
+    candidate: &RouteCandidate,
+    expected_url: &str,
+    total: u64,
+    chunk_size: u64,
+    threads: usize,
+    part_path: &Path,
+    meta_path: &Path,
+    transport: &impl Transport,
+    gen_id: u64,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<u64> {
+    let meta = match inspect_resume_meta(meta_path, part_path, expected_url) {
+        Some(existing) if existing.total == total => existing,
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "文件长度与已保存断点不一致",
+            ));
+        }
+        None => {
+            {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(part_path)?;
+                file.set_len(total)?;
+            }
+            let count = total.div_ceil(chunk_size) as usize;
+            let fresh = ResumeMeta {
+                url: expected_url.to_string(),
+                total,
+                chunk_size,
+                completed: vec![false; count],
+            };
+            save_resume_meta(meta_path, &fresh)?;
+            fresh
+        }
+    };
+
+    let active_chunk_size = meta.chunk_size;
+    let already_done = completed_bytes(&meta);
+    {
+        let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.generation == gen_id && mgr.active {
+            mgr.last_speed_at = Some(Instant::now());
+            mgr.last_speed_bytes = already_done;
+            mgr.speed_bps = 0;
+        }
+    }
+    update_progress(gen_id, candidate.label, threads, already_done, Some(total));
+    if already_done == total && meta.completed.iter().all(|&done| done) {
+        return Ok(total);
+    }
+
+    let url = candidate
+        .resolved_url
+        .as_ref()
+        .unwrap_or(&candidate.initial_url);
+    let state = Mutex::new((meta, 0usize));
+    let total_written = AtomicU64::new(already_done);
+    let route_failed = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let state = &state;
+                let total_written = &total_written;
+                let route_failed = &route_failed;
+                scope.spawn(move || -> io::Result<()> {
+                    loop {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+                        }
+                        if route_failed.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let next_idx = {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            let total_chunks = guard.0.completed.len();
+                            let mut cursor = guard.1;
+                            while cursor < total_chunks && guard.0.completed[cursor] {
+                                cursor += 1;
+                            }
+                            if cursor >= total_chunks {
+                                guard.1 = total_chunks;
+                                None
+                            } else {
+                                guard.1 = cursor + 1;
+                                Some(cursor)
+                            }
+                        };
+                        let Some(idx) = next_idx else {
+                            return Ok(());
+                        };
+                        let (start, end) = chunk_bounds(idx, active_chunk_size, total);
+                        let res = fetch_range_chunk(
+                            url,
+                            candidate.mirror_host,
+                            candidate.label,
+                            threads,
+                            total,
+                            start,
+                            end,
+                            part_path,
+                            transport,
+                            gen_id,
+                            cancel,
+                            deadline,
+                            total_written,
+                        );
+                        match res {
+                            Ok(_) => {
+                                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.0.completed[idx] = true;
+                                if let Err(e) = save_resume_meta(meta_path, &guard.0) {
+                                    route_failed.store(true, Ordering::Release);
+                                    return Err(e);
+                                }
+                            }
+                            Err(e) => {
+                                route_failed.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join()
+                .map_err(|_| io::Error::other("下载线程异常退出"))??;
+        }
+        Ok::<(), io::Error>(())
+    })?;
+
+    let final_state = state.into_inner().unwrap_or_else(|e| e.into_inner()).0;
+    if !final_state.completed.iter().all(|&done| done) || completed_bytes(&final_state) != total {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "断点分片未全部完成",
+        ));
+    }
+    Ok(total)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn download_multi_thread(
     candidate: &RouteCandidate,
     total: u64,
@@ -1007,69 +1374,21 @@ fn download_multi_thread(
                 let end = ((idx as u64 + 1) * chunk).min(total) - 1;
                 let total_written = &total_written;
                 scope.spawn(move || -> io::Result<u64> {
-                    let (mut response, _) = fetch(
-                        transport,
+                    fetch_range_chunk(
                         url,
                         candidate.mirror_host,
-                        Some((start, end)),
-                        deadline,
+                        candidate.label,
+                        threads,
+                        total,
+                        start,
+                        end,
+                        part_path,
+                        transport,
+                        gen_id,
                         cancel,
-                    )?;
-                    identity(&response)?;
-                    if response.status != 206 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "不支持分段下载"));
-                    }
-                    let cr = response.content_range.as_deref().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "缺少 Content-Range")
-                    })?;
-                    let (r_start, r_end, r_total) = parse_content_range(cr, start, end)
-                        .ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "分段范围不匹配")
-                        })?;
-                    if r_start != start || r_end != end || r_total != total {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "分段长度不一致"));
-                    }
-                    let expected = end - start + 1;
-                    if response.content_length.is_some_and(|len| len != expected) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "分片长度与响应头不符",
-                        ));
-                    }
-                    let mut file = OpenOptions::new().write(true).open(part_path)?;
-                    file.seek(SeekFrom::Start(start))?;
-                    let mut buf = [0u8; 64 * 1024];
-                    let mut seg_written = 0u64;
-                    while seg_written < expected {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
-                        }
-                        remaining(deadline)?;
-                        let n = response.reader.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        let next_total = seg_written + n as u64;
-                        if next_total > expected {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "分片数据超出预期长度",
-                            ));
-                        }
-                        file.write_all(&buf[..n])?;
-                        seg_written = next_total;
-                        let overall =
-                            total_written.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-                        update_progress(gen_id, candidate.label, threads, overall, Some(total));
-                    }
-                    if seg_written != expected {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "分片下载提前结束",
-                        ));
-                    }
-                    file.flush()?;
-                    Ok(seg_written)
+                        deadline,
+                        total_written,
+                    )
                 })
             })
             .collect();
@@ -1169,10 +1488,45 @@ fn run_download(
     gen_id: u64,
     cancel: &AtomicBool,
 ) -> Option<PathBuf> {
+    run_download_with_options(
+        parsed,
+        dir,
+        transport,
+        gen_id,
+        cancel,
+        RESUME_THRESHOLD,
+        RESUME_CHUNK_SIZE,
+    )
+}
+
+fn run_download_with_options(
+    parsed: &ParsedUrl,
+    dir: &Path,
+    transport: &impl Transport,
+    gen_id: u64,
+    cancel: &AtomicBool,
+    resume_threshold: u64,
+    resume_chunk_size: u64,
+) -> Option<PathBuf> {
     let candidates = build_candidates(parsed);
     let ranked = probe_routes(&candidates, &parsed.filename, transport, cancel);
     if cancel.load(Ordering::Acquire) {
         return None;
+    }
+
+    let expected_url = parsed.download_url.as_https();
+    let key = resume_key(&parsed.download_url);
+    let resume_part_path = dir.join(format!("{}.{key}.cng-part", parsed.filename));
+    let resume_meta_path = dir.join(format!("{}.{key}.cng-meta.json", parsed.filename));
+
+    if let Some(existing) = inspect_resume_meta(&resume_meta_path, &resume_part_path, &expected_url)
+    {
+        let any_total = ranked.iter().any(|c| c.total.is_some());
+        let any_match = ranked.iter().any(|c| c.total == Some(existing.total));
+        if any_total && !any_match {
+            let _ = fs::remove_file(&resume_part_path);
+            let _ = fs::remove_file(&resume_meta_path);
+        }
     }
 
     let final_target = unique_path(dir, &parsed.filename);
@@ -1183,11 +1537,16 @@ fn run_download(
 
     for candidate in &ranked {
         if cancel.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&resume_part_path);
+            let _ = fs::remove_file(&resume_meta_path);
             return None;
         }
+        let resumable = candidate
+            .total
+            .is_some_and(|total| candidate.supports_range && total >= resume_threshold);
         let threads = match candidate.total {
             Some(total) if candidate.supports_range && total >= RANGE_THRESHOLD => {
-                if total >= FOUR_THREAD_THRESHOLD {
+                if total >= FOUR_THREAD_THRESHOLD || resumable {
                     4
                 } else {
                     2
@@ -1196,7 +1555,22 @@ fn run_download(
             _ => 1,
         };
 
-        let result = if threads > 1 {
+        let result = if resumable {
+            let total = candidate.total.unwrap();
+            download_resumable_chunks(
+                candidate,
+                &expected_url,
+                total,
+                resume_chunk_size,
+                threads,
+                &resume_part_path,
+                &resume_meta_path,
+                transport,
+                gen_id,
+                cancel,
+                deadline,
+            )
+        } else if threads > 1 {
             let total = candidate.total.unwrap();
             let multi = download_multi_thread(
                 candidate, total, threads, &part_path, transport, gen_id, cancel, deadline,
@@ -1208,6 +1582,7 @@ fn run_download(
                         let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
                         if mgr.generation == gen_id && mgr.active {
                             mgr.status = format!("{} 分段失败，切换单线程重试…", candidate.label);
+                            mgr.progress_permille = None;
                             mgr.last_speed_at = None;
                             mgr.last_speed_bytes = 0;
                             mgr.speed_bps = 0;
@@ -1244,39 +1619,83 @@ fn run_download(
                 } else {
                     final_target.clone()
                 };
-                if let Err(e) = fs::rename(&part_path, &save_to) {
+                let src_part = if resumable {
+                    &resume_part_path
+                } else {
+                    &part_path
+                };
+                if let Err(e) = fs::rename(src_part, &save_to) {
                     last_err = format!("无法写入目标文件：{e}");
                     continue;
                 }
-                guard.disarm();
+                if resumable {
+                    let _ = fs::remove_file(&resume_meta_path);
+                } else {
+                    guard.disarm();
+                    let _ = fs::remove_file(&resume_part_path);
+                    let _ = fs::remove_file(&resume_meta_path);
+                }
+                let saved_name = save_to
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&parsed.filename)
+                    .to_string();
                 let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
                 if mgr.generation == gen_id && !cancel.load(Ordering::Acquire) {
                     mgr.active = false;
+                    mgr.progress_permille = Some(1000);
+                    mgr.completed_seq = mgr.completed_seq.wrapping_add(1);
+                    mgr.completed_name = Some(saved_name.clone());
                     mgr.status = format!("下载完成 · {}", format_bytes(bytes));
-                    mgr.detail = format!(
-                        "线路：{} · 已保存到 {}",
-                        candidate.label,
-                        save_to
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&parsed.filename)
-                    );
+                    mgr.detail = format!("线路：{} · 已保存到 {}", candidate.label, saved_name);
                     mgr.saved_path = Some(save_to.clone());
                 }
                 return Some(save_to);
             }
             Err(e) => {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = fs::remove_file(&resume_part_path);
+                    let _ = fs::remove_file(&resume_meta_path);
+                    return None;
+                }
                 last_err = format!("{}：{e}", candidate.label);
-                let _ = fs::remove_file(&part_path);
+                if !resumable {
+                    let _ = fs::remove_file(&part_path);
+                }
             }
         }
     }
 
-    let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
-    if mgr.generation == gen_id && !cancel.load(Ordering::Acquire) {
-        mgr.active = false;
-        mgr.status = "下载失败".into();
-        mgr.detail = last_err;
+    if !cancel.load(Ordering::Acquire) {
+        let resumable_progress =
+            inspect_resume_meta(&resume_meta_path, &resume_part_path, &expected_url).and_then(
+                |meta| {
+                    let done = completed_bytes(&meta);
+                    (done > 0 && done < meta.total).then_some((done, meta.total))
+                },
+            );
+        let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.generation == gen_id {
+            mgr.active = false;
+            if let Some((done, total)) = resumable_progress {
+                mgr.status = "下载中断（已保留断点）".into();
+                mgr.detail = format!(
+                    "已保存 {} / {}，点击「开始下载」即可继续（{last_err}）",
+                    format_bytes(done),
+                    format_bytes(total)
+                );
+                mgr.progress_permille = Some(((done.saturating_mul(1000)) / total).min(999) as u16);
+            } else {
+                let _ = fs::remove_file(&resume_part_path);
+                let _ = fs::remove_file(&resume_meta_path);
+                mgr.progress_permille = None;
+                mgr.status = "下载失败".into();
+                mgr.detail = last_err;
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&resume_part_path);
+        let _ = fs::remove_file(&resume_meta_path);
     }
     None
 }
@@ -1624,5 +2043,353 @@ mod tests {
         assert!(!ranked.is_empty());
         assert!(saw_mirror_direct.load(Ordering::Acquire));
         assert!(saw_official_non_direct.load(Ordering::Acquire));
+    }
+
+    static TEST_MANAGER_LOCK: Mutex<()> = Mutex::new(());
+
+    fn begin_test_manager() -> u64 {
+        let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+        mgr.generation = mgr.generation.max(10_000).wrapping_add(1);
+        mgr.active = true;
+        mgr.progress_permille = None;
+        mgr.completed_name = None;
+        mgr.saved_path = None;
+        mgr.last_speed_at = None;
+        mgr.last_speed_bytes = 0;
+        mgr.speed_bps = 0;
+        mgr.generation
+    }
+
+    #[test]
+    fn extracts_github_url_from_clipboard_variants() {
+        assert_eq!(
+            extract_github_url("  https://github.com/owner/repo/releases/download/v1.0/app.zip  "),
+            Some((
+                "https://github.com/owner/repo/releases/download/v1.0/app.zip".into(),
+                "app.zip".into()
+            ))
+        );
+        assert_eq!(
+            extract_github_url("\"https://raw.githubusercontent.com/owner/repo/main/cfg.json\""),
+            Some((
+                "https://raw.githubusercontent.com/owner/repo/main/cfg.json".into(),
+                "cfg.json".into()
+            ))
+        );
+        assert_eq!(
+            extract_github_url("git clone --depth=1 https://github.com/owner/repo.git"),
+            Some((
+                "https://github.com/owner/repo.git".into(),
+                "repo-HEAD.zip".into()
+            ))
+        );
+        assert_eq!(
+            extract_github_url("github.com/owner/repo/blob/main/README.md\nignored second line"),
+            Some((
+                "github.com/owner/repo/blob/main/README.md".into(),
+                "README.md".into()
+            ))
+        );
+        assert_eq!(extract_github_url("https://example.com/file.zip"), None);
+        assert_eq!(extract_github_url("hello world"), None);
+        assert_eq!(extract_github_url(&"a".repeat(5000)), None);
+    }
+
+    #[test]
+    fn resumes_large_download_across_interruption_and_mirror_switch() {
+        let _lock = TEST_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const CHUNK: u64 = 128 * 1024;
+        const TOTAL: usize = 1024 * 1024;
+        let payload: Vec<u8> = (0..TOTAL).map(|i| ((i * 17 + 13) % 251) as u8).collect();
+        let parsed =
+            parse_github_url("https://github.com/owner/repo/releases/download/v2.0/resume.bin")
+                .unwrap();
+        let key = resume_key(&parsed.download_url);
+        let dir = temp_dir("resume");
+        let part_path = dir.join(format!("{}.{key}.cng-part", parsed.filename));
+        let meta_path = dir.join(format!("{}.{key}.cng-meta.json", parsed.filename));
+
+        let seq_before = snapshot().completed_seq;
+        let gen1 = begin_test_manager();
+        let payload_ref1 = &payload;
+        let transport1 =
+            MockTransport(move |url: &Url, range: Option<(u64, u64)>, _direct: bool| {
+                // Only mirror1 passes probe; download fails for any chunk starting at >= 3 * CHUNK.
+                if url.host != "gh-proxy.com" {
+                    return Err(io::Error::other("mirror unavailable in phase 1"));
+                }
+                if let Some((start, end)) = range {
+                    // Probe uses (0, 65535); chunks start at 0, 128K, 256K, 384K...
+                    if start >= 3 * CHUNK {
+                        return Err(io::Error::other("simulated disconnect"));
+                    }
+                    let _ = end;
+                }
+                Ok(ok_response(
+                    payload_ref1,
+                    range,
+                    Some("application/octet-stream"),
+                ))
+            });
+
+        let cancel1 = AtomicBool::new(false);
+        let out1 = run_download_with_options(
+            &parsed,
+            &dir,
+            &transport1,
+            gen1,
+            &cancel1,
+            256 * 1024,
+            CHUNK,
+        );
+        assert!(out1.is_none());
+        assert!(part_path.exists());
+        assert!(meta_path.exists());
+        let saved_meta =
+            inspect_resume_meta(&meta_path, &part_path, &parsed.download_url.as_https())
+                .expect("resume meta should be preserved");
+        assert_eq!(
+            saved_meta.completed,
+            vec![true, true, true, false, false, false, false, false]
+        );
+        let snap1 = snapshot();
+        assert!(!snap1.active);
+        assert_eq!(snap1.progress_permille, Some(375));
+        assert!(snap1.status.contains("保留断点"));
+
+        // Phase 2: gh-proxy.com is down, mirror2 succeeds and asserts completed chunks 0..3 are NOT re-downloaded.
+        let gen2 = begin_test_manager();
+        let payload_ref2 = &payload;
+        let transport2 =
+            MockTransport(move |url: &Url, range: Option<(u64, u64)>, _direct: bool| {
+                if url.host != "gh-proxy.org" {
+                    return Err(io::Error::other("other mirror offline in phase 2"));
+                }
+                if let Some((start, end)) = range {
+                    let is_probe = start == 0 && end == PROBE_BYTES - 1;
+                    if !is_probe && start < 3 * CHUNK {
+                        panic!("completed chunk ({start}-{end}) must not be re-requested");
+                    }
+                }
+                Ok(ok_response(
+                    payload_ref2,
+                    range,
+                    Some("application/octet-stream"),
+                ))
+            });
+
+        let cancel2 = AtomicBool::new(false);
+        let out2 = run_download_with_options(
+            &parsed,
+            &dir,
+            &transport2,
+            gen2,
+            &cancel2,
+            256 * 1024,
+            CHUNK,
+        )
+        .expect("resumed download should complete");
+        assert_eq!(fs::read(&out2).unwrap(), payload);
+        assert!(!part_path.exists());
+        assert!(!meta_path.exists());
+        let snap2 = snapshot();
+        assert!(!snap2.active);
+        assert_eq!(snap2.progress_permille, Some(1000));
+        assert_eq!(snap2.completed_seq, seq_before + 1);
+        assert_eq!(snap2.completed_name.as_deref(), Some("resume.bin"));
+        assert_eq!(snap2.saved_path.as_ref(), Some(&out2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumable_download_cancel_cleans_up_part_and_meta() {
+        const CHUNK: u64 = 128 * 1024;
+        let payload = vec![9u8; 512 * 1024];
+        let payload_ref = &payload;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_in_transport = cancel.clone();
+        let transport =
+            MockTransport(move |_url: &Url, range: Option<(u64, u64)>, direct: bool| {
+                assert!(!direct);
+                if let Some((start, _)) = range {
+                    if start >= CHUNK {
+                        cancel_in_transport.store(true, Ordering::Release);
+                    }
+                }
+                Ok(ok_response(
+                    payload_ref,
+                    range,
+                    Some("application/octet-stream"),
+                ))
+            });
+        let parsed = parse_github_url(
+            "https://release-assets.githubusercontent.com/888?response-content-disposition=attachment%3B%20filename%3Dcancel-resume.bin",
+        )
+        .unwrap();
+        let dir = temp_dir("cancel-resume");
+        let saved =
+            run_download_with_options(&parsed, &dir, &transport, 901, &cancel, 256 * 1024, CHUNK);
+        assert!(saved.is_none());
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert!(
+            entries.is_empty(),
+            "resumable files leaked after cancel: {entries:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumable_download_resets_stale_checkpoint_when_upstream_size_changes() {
+        let _lock = TEST_MANAGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const CHUNK: u64 = 128 * 1024;
+        let old_payload = vec![1u8; 512 * 1024];
+        let new_payload: Vec<u8> = (0..(640 * 1024))
+            .map(|i| ((i * 29 + 7) % 251) as u8)
+            .collect();
+        let parsed =
+            parse_github_url("https://github.com/owner/repo/archive/refs/heads/main.zip").unwrap();
+        let key = resume_key(&parsed.download_url);
+        let dir = temp_dir("stale-resume");
+        let part_path = dir.join(format!("{}.{key}.cng-part", parsed.filename));
+        let meta_path = dir.join(format!("{}.{key}.cng-meta.json", parsed.filename));
+
+        // Phase 1: create an interrupted 512 KiB checkpoint (first chunk completed).
+        let gen1 = begin_test_manager();
+        let old_ref = &old_payload;
+        let transport1 =
+            MockTransport(move |url: &Url, range: Option<(u64, u64)>, _direct: bool| {
+                if url.host != "gh-proxy.com" {
+                    return Err(io::Error::other("unavailable"));
+                }
+                if let Some((start, _)) = range {
+                    if start >= CHUNK {
+                        return Err(io::Error::other("cut mid-download"));
+                    }
+                }
+                Ok(ok_response(
+                    old_ref,
+                    range,
+                    Some("application/octet-stream"),
+                ))
+            });
+        let cancel1 = AtomicBool::new(false);
+        assert!(run_download_with_options(
+            &parsed,
+            &dir,
+            &transport1,
+            gen1,
+            &cancel1,
+            256 * 1024,
+            CHUNK,
+        )
+        .is_none());
+        assert!(meta_path.exists());
+        assert!(part_path.exists());
+
+        // Case A: if one mirror still matches the old size while another differs, keep the
+        // checkpoint and finish resuming from the matching mirror.
+        let gen2 = begin_test_manager();
+        let old_ref2 = &old_payload;
+        let new_ref_partial = &new_payload;
+        let transport_partial =
+            MockTransport(move |url: &Url, range: Option<(u64, u64)>, _direct: bool| {
+                if url.host == "gh-proxy.com" {
+                    return Ok(ok_response(
+                        new_ref_partial,
+                        range,
+                        Some("application/octet-stream"),
+                    ));
+                }
+                if url.host == "ghfast.top" {
+                    if let Some((start, end)) = range {
+                        let is_probe = start == 0 && end == PROBE_BYTES - 1;
+                        if !is_probe && start < CHUNK {
+                            panic!("completed chunk ({start}-{end}) must not be re-downloaded");
+                        }
+                    }
+                    return Ok(ok_response(
+                        old_ref2,
+                        range,
+                        Some("application/octet-stream"),
+                    ));
+                }
+                Err(io::Error::other("unavailable"))
+            });
+        let cancel2 = AtomicBool::new(false);
+        let resumed_old = run_download_with_options(
+            &parsed,
+            &dir,
+            &transport_partial,
+            gen2,
+            &cancel2,
+            256 * 1024,
+            CHUNK,
+        )
+        .expect("matching mirror should resume old checkpoint");
+        assert_eq!(fs::read(&resumed_old).unwrap(), old_payload);
+        assert!(!part_path.exists());
+        assert!(!meta_path.exists());
+        let _ = fs::remove_file(&resumed_old);
+
+        // Case B: re-create the 512 KiB checkpoint, then have ALL available routes report 640 KiB.
+        let gen3 = begin_test_manager();
+        let old_ref3 = &old_payload;
+        let transport3 =
+            MockTransport(move |url: &Url, range: Option<(u64, u64)>, _direct: bool| {
+                if url.host != "gh-proxy.com" {
+                    return Err(io::Error::other("unavailable"));
+                }
+                if let Some((start, _)) = range {
+                    if start >= CHUNK {
+                        return Err(io::Error::other("cut mid-download"));
+                    }
+                }
+                Ok(ok_response(
+                    old_ref3,
+                    range,
+                    Some("application/octet-stream"),
+                ))
+            });
+        let cancel3 = AtomicBool::new(false);
+        assert!(run_download_with_options(
+            &parsed,
+            &dir,
+            &transport3,
+            gen3,
+            &cancel3,
+            256 * 1024,
+            CHUNK,
+        )
+        .is_none());
+        assert!(meta_path.exists());
+
+        let gen4 = begin_test_manager();
+        let new_ref = &new_payload;
+        let transport4 =
+            MockTransport(move |url: &Url, range: Option<(u64, u64)>, _direct: bool| {
+                if url.host != "gh-proxy.com" && url.host != "ghfast.top" {
+                    return Err(io::Error::other("unavailable"));
+                }
+                Ok(ok_response(
+                    new_ref,
+                    range,
+                    Some("application/octet-stream"),
+                ))
+            });
+        let cancel4 = AtomicBool::new(false);
+        let out_new = run_download_with_options(
+            &parsed,
+            &dir,
+            &transport4,
+            gen4,
+            &cancel4,
+            256 * 1024,
+            CHUNK,
+        )
+        .expect("stale checkpoint should be reset and new file downloaded");
+        assert_eq!(fs::read(&out_new).unwrap(), new_payload);
+        assert!(!part_path.exists());
+        assert!(!meta_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

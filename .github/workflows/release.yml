@@ -79,6 +79,9 @@ jobs:
       - name: Check UI contrast
         run: python tools/check-ui-contrast.py
 
+      - name: Test Liunian App release sync script
+        run: python tools/test-sync-liunian-app.py
+
       - name: Locate Inno Setup 6 or install verified compiler
         id: inno
         run: |
@@ -234,3 +237,35 @@ jobs:
           }
           gh release create $env:RELEASE_TAG --repo $env:GH_REPO --verify-tag --title "校园网守护 $env:RELEASE_TAG" @notesArguments @releaseAssets
           if ($LASTEXITCODE -ne 0) { throw 'Creating the GitHub release failed. Existing releases are not overwritten.' }
+
+  publish-liunian:
+    name: Sync tagged release to Liunian App
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, publish]
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download validated build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64-${{ needs.build.outputs.version }}
+          path: release-assets
+
+      - name: Sync installer and portable archives to Liunian App
+        env:
+          LIUNIAN_APP_AGENT_TOKEN: ${{ secrets.LIUNIAN_APP_AGENT_TOKEN }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python tools/sync-liunian-app.py --version $env:RELEASE_VERSION --assets-dir release-assets --skip-if-missing-token
+          if ($LASTEXITCODE -ne 0) { throw 'Syncing release assets to Liunian App failed.' }

@@ -17,6 +17,8 @@ mod tests {
             Some(TrayAction::Menu { use_icon: false })
         );
         assert_eq!(tray_action(0, 0x1_0401), Some(TrayAction::Open));
+        assert_eq!(tray_action(0, 0x1_0405), Some(TrayAction::BalloonClick));
+        assert_eq!(tray_action(1, 0x405), Some(TrayAction::BalloonClick));
         assert_eq!(
             tray_action(0, 0x1_007b),
             Some(TrayAction::Menu { use_icon: true })
@@ -62,6 +64,114 @@ mod tests {
             ),
             "部分网络已连接"
         );
+    }
+
+    #[test]
+    fn tray_tooltip_shows_network_optimization_rate_and_active_download() {
+        let off = super::tray_tooltip_text("校园网在线", false, "—", 0, false, "");
+        assert_eq!(off, "校园网守护 · 校园网已连接\n网络优选：已关闭");
+        assert!(off.encode_utf16().count() < 128);
+
+        let waiting = super::tray_tooltip_text("校园网在线", true, "—", 0, false, "");
+        assert_eq!(
+            waiting,
+            "校园网守护 · 校园网已连接\n网络优选：已开启（等待新连接）"
+        );
+
+        let active = super::tray_tooltip_text(
+            "校园网在线",
+            true,
+            "+38.6%",
+            121,
+            true,
+            "正在下载 62.0% · 12.4 MB/s",
+        );
+        assert!(active.contains("优化率 +38.6% · 121 次"));
+        assert!(active.contains("GitHub 下载：正在下载 62.0% · 12.4 MB/s"));
+        assert!(active.encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn tray_menu_copy_label_truncates_long_filenames_cleanly() {
+        assert_eq!(
+            super::tray_clipboard_copy_label(None),
+            "复制剪贴板 GitHub 加速链接"
+        );
+        assert_eq!(
+            super::tray_clipboard_copy_label(Some("setup.zip")),
+            "复制 GitHub 加速链接（setup.zip）"
+        );
+        let long = "超级无敌特别长的测试中文安装包文件名-v1.0.0.exe";
+        let label = super::tray_clipboard_copy_label(Some(long));
+        assert!(label.starts_with("复制 GitHub 加速链接（"));
+        assert!(label.ends_with("…）"));
+        assert!(!label.contains(".exe"));
+        assert_eq!(label.chars().count(), 41);
+    }
+
+    #[test]
+    fn overview_badges_parse_dual_line_status_and_latencies() {
+        let settings = super::Settings::default();
+        let both_online = super::overview_link_badges(
+            "Wi-Fi：校园网在线\r\n以太网：校园网在线\r\n系统选路：WHUT-ISP",
+            &settings,
+            &[],
+            Some(24),
+            Some(18),
+        );
+        assert_eq!(both_online[0].label, "Wi-Fi 在线 · 24 ms");
+        assert_eq!(both_online[0].tone, super::LinkBadgeTone::Online);
+        assert_eq!(both_online[1].label, "以太网 在线 · 18 ms");
+        assert_eq!(both_online[1].tone, super::LinkBadgeTone::Online);
+
+        let partial = super::overview_link_badges(
+            "Wi-Fi：校园网在线\r\n以太网：校园网络不匹配或不可用，已暂停",
+            &settings,
+            &[],
+            Some(29),
+            Some(15),
+        );
+        assert_eq!(partial[0].label, "Wi-Fi 在线 · 29 ms");
+        assert_eq!(partial[1].label, "以太网 离线");
+        assert_eq!(partial[1].tone, super::LinkBadgeTone::Muted);
+
+        let attention = super::overview_link_badges(
+            "Wi-Fi：需要人工处理验证码，请打开认证页面\r\n以太网：正在等待认证或运营商拨号结果",
+            &settings,
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(attention[0].label, "Wi-Fi 异常");
+        assert_eq!(attention[0].tone, super::LinkBadgeTone::Attention);
+        assert_eq!(attention[1].label, "以太网 检测中");
+        assert_eq!(attention[1].tone, super::LinkBadgeTone::Working);
+    }
+
+    #[test]
+    fn overview_badges_handle_single_network_and_passive_second_exit() {
+        let settings = super::Settings {
+            adapter_id: "wifi-1".into(),
+            secondary_adapter_id: String::new(),
+            username: "u".into(),
+            http_acknowledged: true,
+            autostart: false,
+        };
+        let adapters = vec![super::Adapter {
+            id: "wifi-1".into(),
+            name: "WLAN / Wi-Fi: WHUT-ISP".into(),
+        }];
+        let single_idle =
+            super::overview_link_badges("校园网在线", &settings, &adapters, Some(22), None);
+        assert_eq!(single_idle[0].label, "Wi-Fi 在线 · 22 ms");
+        assert_eq!(single_idle[1].label, "以太网 未启用");
+        assert_eq!(single_idle[1].tone, super::LinkBadgeTone::Muted);
+
+        let single_with_eth =
+            super::overview_link_badges("校园网在线", &settings, &adapters, Some(22), Some(14));
+        assert_eq!(single_with_eth[0].label, "Wi-Fi 在线 · 22 ms");
+        assert_eq!(single_with_eth[1].label, "以太网 可用 · 14 ms");
+        assert_eq!(single_with_eth[1].tone, super::LinkBadgeTone::Online);
     }
 
     #[test]
@@ -670,21 +780,185 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 enum TrayAction {
     Open,
     Menu { use_icon: bool },
+    BalloonClick,
 }
 fn tray_action(icon_or_anchor: usize, packed: isize) -> Option<TrayAction> {
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CONTEXTMENU: u32 = 0x007b;
     const NIN_KEYSELECT: u32 = 0x0401;
+    const NIN_BALLOONUSERCLICK: u32 = 0x0405;
     let packed = packed as u32;
     let icon_id = packed >> 16;
     match (icon_id, packed & 0xffff) {
         (TRAY_ICON_ID, WM_CONTEXTMENU) => Some(TrayAction::Menu { use_icon: true }),
         (TRAY_ICON_ID, NIN_KEYSELECT | WM_LBUTTONDBLCLK) => Some(TrayAction::Open),
+        (TRAY_ICON_ID, NIN_BALLOONUSERCLICK) => Some(TrayAction::BalloonClick),
         (0, WM_LBUTTONDBLCLK) if icon_or_anchor == TRAY_ICON_ID as usize => Some(TrayAction::Open),
+        (0, NIN_BALLOONUSERCLICK) if icon_or_anchor == TRAY_ICON_ID as usize => {
+            Some(TrayAction::BalloonClick)
+        }
         (0, WM_RBUTTONUP) if icon_or_anchor == TRAY_ICON_ID as usize => {
             Some(TrayAction::Menu { use_icon: false })
         }
         _ => None,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkBadgeTone {
+    Online,
+    Working,
+    Attention,
+    Muted,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkBadge {
+    label: String,
+    tone: LinkBadgeTone,
+}
+fn classify_link_line(line: &str) -> (LinkBadgeTone, &'static str) {
+    if connection_tone(line) == ConnectionTone::Online {
+        (LinkBadgeTone::Online, "在线")
+    } else if line.contains("不可用") || line.contains("未连接") || line.contains("已暂停")
+    {
+        (LinkBadgeTone::Muted, "离线")
+    } else if connection_tone(line) == ConnectionTone::Attention {
+        (LinkBadgeTone::Attention, "异常")
+    } else {
+        (LinkBadgeTone::Working, "检测中")
+    }
+}
+fn adapter_is_wifi(id: &str, adapters: &[Adapter]) -> Option<bool> {
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(adapter) = adapters.iter().find(|a| a.id == id) {
+        let lower = adapter.name.to_ascii_lowercase();
+        if lower.contains("wi-fi")
+            || lower.contains("wlan")
+            || adapter.name.contains("无线")
+            || lower.contains("whut-")
+        {
+            return Some(true);
+        }
+        if adapter.name.contains("以太网") || lower.contains("ethernet") {
+            return Some(false);
+        }
+    }
+    if id.contains("\"ssid\":null") {
+        Some(false)
+    } else if id.contains("\"ssid\":") {
+        Some(true)
+    } else {
+        None
+    }
+}
+fn format_link_badge(
+    kind: &str,
+    tone: LinkBadgeTone,
+    state: &str,
+    latency_ms: Option<u64>,
+) -> LinkBadge {
+    let label = if tone == LinkBadgeTone::Online {
+        match latency_ms {
+            Some(ms) => format!("{kind} {state} · {ms} ms"),
+            None => format!("{kind} {state}"),
+        }
+    } else {
+        format!("{kind} {state}")
+    };
+    LinkBadge { label, tone }
+}
+fn passive_link_badge(kind: &str, latency_ms: Option<u64>, configured: bool) -> LinkBadge {
+    if let Some(ms) = latency_ms {
+        format_link_badge(kind, LinkBadgeTone::Online, "可用", Some(ms))
+    } else {
+        LinkBadge {
+            label: format!("{kind} {}", if configured { "未启用" } else { "未配置" }),
+            tone: LinkBadgeTone::Muted,
+        }
+    }
+}
+fn overview_link_badges(
+    status: &str,
+    settings: &Settings,
+    adapters: &[Adapter],
+    wifi_ms: Option<u64>,
+    eth_ms: Option<u64>,
+) -> [LinkBadge; 2] {
+    let wifi_line = status.lines().find_map(|l| l.strip_prefix("Wi-Fi："));
+    let eth_line = status.lines().find_map(|l| l.strip_prefix("以太网："));
+    if wifi_line.is_some() || eth_line.is_some() {
+        let wifi = if let Some(line) = wifi_line {
+            let (tone, state) = classify_link_line(line);
+            format_link_badge("Wi-Fi", tone, state, wifi_ms)
+        } else {
+            passive_link_badge("Wi-Fi", wifi_ms, true)
+        };
+        let eth = if let Some(line) = eth_line {
+            let (tone, state) = classify_link_line(line);
+            format_link_badge("以太网", tone, state, eth_ms)
+        } else {
+            passive_link_badge("以太网", eth_ms, true)
+        };
+        return [wifi, eth];
+    }
+    let (tone, state) = classify_link_line(status);
+    match adapter_is_wifi(&settings.adapter_id, adapters) {
+        Some(true) => [
+            format_link_badge("Wi-Fi", tone, state, wifi_ms),
+            passive_link_badge("以太网", eth_ms, true),
+        ],
+        Some(false) => [
+            passive_link_badge("Wi-Fi", wifi_ms, true),
+            format_link_badge("以太网", tone, state, eth_ms),
+        ],
+        None if !settings.adapter_id.is_empty() => [
+            format_link_badge("Wi-Fi", tone, state, wifi_ms),
+            passive_link_badge("以太网", eth_ms, true),
+        ],
+        None => [
+            passive_link_badge("Wi-Fi", wifi_ms, false),
+            passive_link_badge("以太网", eth_ms, false),
+        ],
+    }
+}
+fn tray_tooltip_text(
+    status: &str,
+    cf_enabled: bool,
+    cf_rate: &str,
+    cf_count: usize,
+    dl_active: bool,
+    dl_status: &str,
+) -> String {
+    let mut lines = Vec::with_capacity(3);
+    lines.push(format!("校园网守护 · {}", connection_heading(status)));
+    let cf_line = if !cf_enabled {
+        "网络优选：已关闭".to_string()
+    } else if cf_count > 0 && !cf_rate.is_empty() && cf_rate != "—" {
+        format!("网络优选：已开启（优化率 {cf_rate} · {cf_count} 次）")
+    } else if cf_count > 0 {
+        format!("网络优选：已开启（已优选 {cf_count} 次）")
+    } else {
+        "网络优选：已开启（等待新连接）".to_string()
+    };
+    lines.push(cf_line);
+    if dl_active && !dl_status.is_empty() {
+        lines.push(format!("GitHub 下载：{dl_status}"));
+    }
+    lines.join("\n")
+}
+fn tray_clipboard_copy_label(filename: Option<&str>) -> String {
+    match filename {
+        Some(name) if !name.is_empty() => {
+            let short = if name.chars().count() > 24 {
+                let prefix: String = name.chars().take(24).collect();
+                format!("{prefix}…")
+            } else {
+                name.to_string()
+            };
+            format!("复制 GitHub 加速链接（{short}）")
+        }
+        _ => "复制剪贴板 GitHub 加速链接".to_string(),
     }
 }
 fn overview_network_text(settings: &Settings, adapters: &[Adapter]) -> (String, String) {
@@ -785,9 +1059,10 @@ mod win {
     use super::theme;
     use super::{
         adapter_options, autostart_value_matches, connection_heading, copy_utf16,
-        matches_terminated_username, notify_network_change, notify_quit, overview_network_text,
-        scale_for_dpi, settings_allowed, settings_failure_message, settings_transaction,
-        should_notify, Adapter, Event, PanelWidth, RouteAuthorization, RouteSave, Settings,
+        matches_terminated_username, notify_network_change, notify_quit, overview_link_badges,
+        overview_network_text, scale_for_dpi, settings_allowed, settings_failure_message,
+        settings_transaction, should_notify, tray_clipboard_copy_label, tray_tooltip_text, Adapter,
+        Event, LinkBadge, LinkBadgeTone, PanelWidth, RouteAuthorization, RouteSave, Settings,
         UiAnalytics, UiDiagnostics, UiUpdates, UpdateState,
     };
     use super::{tray_action, TrayAction, TRAY_ICON_ID, WM_LBUTTONDBLCLK};
@@ -797,6 +1072,7 @@ mod win {
         ffi::c_void,
         mem::{size_of, zeroed},
         os::windows::ffi::OsStrExt,
+        path::{Path, PathBuf},
         ptr::{null, null_mut},
         sync::{
             atomic::{AtomicU64, Ordering},
@@ -824,6 +1100,7 @@ mod win {
     const NIF_SHOWTIP: u32 = 0x80;
     const NOTIFYICON_VERSION_4: u32 = 4;
     const WM_DESTROY: u32 = 2;
+    const WM_ACTIVATE: u32 = 0x0006;
     const WM_PAINT: u32 = 0xf;
     const WM_CLOSE: u32 = 0x10;
     const WM_SETTINGCHANGE: u32 = 0x1a;
@@ -911,6 +1188,8 @@ mod win {
     const C_CF_RATE: usize = 161;
     const C_CF_SCOPE_CF: usize = 162;
     const C_CF_SCOPE_GH: usize = 163;
+    const C_CF_RACE_UPSTREAM: usize = 169;
+    const C_CF_ANYCAST_POOL: usize = 170;
     const C_GH_DL_TITLE: usize = 164;
     const C_GH_DL_HINT: usize = 165;
     const C_GH_DL_URL: usize = 166;
@@ -935,12 +1214,17 @@ mod win {
     const M_GH_DL_START: usize = 209;
     const M_GH_DL_COPY: usize = 210;
     const M_GH_DL_OPEN: usize = 211;
+    const M_GH_DL_PASTE: usize = 212;
+    const M_CF_REFRESH: usize = 213;
+    const M_TRAY_CF_PAGE: usize = 214;
+    const M_TRAY_GH_COPY: usize = 215;
     const M_ANALYTICS: usize = 206;
     const M_CHECK_EXTERNAL: usize = 207;
     const BM_GETCHECK: u32 = 0xf0;
     const BM_SETCHECK: u32 = 0xf1;
     const WS_CHILD: u32 = 0x40000000;
     const WS_VISIBLE: u32 = 0x10000000;
+    const GWL_STYLE: i32 = -16;
     const WS_TABSTOP: u32 = 0x10000;
     const SB_CTL: i32 = 2;
     const OBJID_CLIENT: i32 = -4;
@@ -1142,6 +1426,7 @@ mod win {
         fn DispatchMessageW(m: *const Msg) -> isize;
         fn ShowWindow(h: Handle, n: i32) -> i32;
         fn IsWindowVisible(h: Handle) -> i32;
+        fn GetWindowLongW(h: Handle, index: i32) -> i32;
         fn EnableWindow(h: Handle, enabled: i32) -> i32;
         fn SetForegroundWindow(h: Handle) -> i32;
         fn DestroyWindow(h: Handle) -> i32;
@@ -1155,6 +1440,8 @@ mod win {
         fn GetWindowTextW(h: Handle, s: *mut u16, n: i32) -> i32;
         fn SetWindowTextW(h: Handle, s: *const u16) -> i32;
         fn OpenClipboard(h: Handle) -> i32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardData(format: u32) -> Handle;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(format: u32, memory: Handle) -> Handle;
         fn CloseClipboard() -> i32;
@@ -1691,6 +1978,12 @@ mod win {
         gate: Arc<Mutex<()>>,
         request_route_elevation: fn(Handle) -> RouteElevationResult,
         route_elevation: RefCell<Option<mpsc::Receiver<RouteElevationResult>>>,
+        last_dl_completed_seq: Cell<u64>,
+        pending_balloon_file: RefCell<Option<PathBuf>>,
+        last_clipboard_url: RefCell<String>,
+        last_tray_tip: RefCell<String>,
+        overview_badges: RefCell<[LinkBadge; 2]>,
+        last_exit_latencies: Cell<(Option<u64>, Option<u64>)>,
     }
     fn invalidate_inflight(app: &App) -> Result<(), String> {
         let _guard = app.gate.lock().map_err(|_| "网络操作锁异常".to_string())?;
@@ -1735,6 +2028,9 @@ mod win {
     static mut ACTIVE_PAGE: u8 = PAGE_OVERVIEW;
     static mut BUILD_PAGE: u8 = 0;
     static mut HOVERED_BUTTON: Handle = 0;
+    static mut GH_DL_ACTIVE: bool = false;
+    static mut GH_DL_PROGRESS: Option<u16> = None;
+    static mut GH_DL_PULSE_STEP: u8 = 0;
     static mut HERO_EXTRA: i32 = 0;
     static mut DIAGNOSTICS_HEIGHT: i32 = 0;
     static mut DIAGNOSTICS_SUMMARY_HEIGHT: i32 = 20;
@@ -2346,7 +2642,7 @@ mod win {
             portal_width,
             40,
         );
-        set_control_bounds(C_NETWORK_LABEL, 216, network_y + 20, 496, 20);
+        set_control_bounds(C_NETWORK_LABEL, 216, network_y + 20, 116, 20);
         set_control_bounds(
             C_NETWORK_VALUE,
             216,
@@ -2559,7 +2855,7 @@ mod win {
             PAGE_SETTINGS => {
                 ANALYTICS_TOP + analytics_card_height() + 24 + settings_analytics_shift()
             }
-            PAGE_CF => 784,
+            PAGE_CF => 870,
             PAGE_DIAGNOSTICS => DIAGNOSTICS_TOP + DIAGNOSTICS_HEIGHT + 24,
             _ if viewport_height(h) < COMPACT_OVERVIEW_HEIGHT => {
                 OVERVIEW_HEIGHT - COMPACT_OVERVIEW_SHIFT
@@ -2643,6 +2939,9 @@ mod win {
             scale_for_dpi(height, UI_DPI),
         )
     }
+    unsafe fn control_has_visible_style(hwnd: Handle) -> bool {
+        (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+    }
     unsafe fn apply_deferred_moves(moves: &[(Handle, i32, i32, i32, i32)], flags: u32) {
         if moves.is_empty() {
             return;
@@ -2712,7 +3011,7 @@ mod win {
                         || ![C_RECOVERY_REASON, C_RECOVERY_COUNTDOWN, C_RECOVERY_ACTION]
                             .iter()
                             .any(|group| group.contains(&id)));
-                if (IsWindowVisible(item.hwnd) != 0) != visible {
+                if control_has_visible_style(item.hwnd) != visible {
                     ShowWindow(item.hwnd, if visible { 5 } else { 0 });
                 }
                 if !visible {
@@ -2754,7 +3053,7 @@ mod win {
         let mut moves = Vec::new();
         LAYOUT.with(|layout| {
             for item in layout.borrow().iter() {
-                if item.page != ACTIVE_PAGE || IsWindowVisible(item.hwnd) == 0 {
+                if item.page != ACTIVE_PAGE || !control_has_visible_style(item.hwnd) {
                     continue;
                 }
                 let id = GetDlgCtrlID(item.hwnd) as usize;
@@ -2820,7 +3119,10 @@ mod win {
                 }
                 update_diagnostics_layout(h);
             }
-            PAGE_CF => refresh_cf(h),
+            PAGE_CF => {
+                maybe_autofill_github_url(h);
+                refresh_cf(h);
+            }
             _ => update_overview(h),
         }
         scroll_to(h, 0);
@@ -2976,6 +3278,11 @@ mod win {
             let settings = app.settings.borrow();
             let dual = !settings.secondary_adapter_id.is_empty();
             let (network, detail) = overview_network_text(&settings, &adapters);
+            let latencies = crate::cf::exit_latencies();
+            app.last_exit_latencies.set(latencies);
+            let badges =
+                overview_link_badges(&status, &settings, &adapters, latencies.0, latencies.1);
+            *app.overview_badges.borrow_mut() = badges;
             drop(settings);
             SetWindowTextW(
                 GetDlgItem(h, C_NETWORK_LABEL as i32),
@@ -3178,6 +3485,94 @@ mod win {
             GlobalFree(memory);
         }
         copied
+    }
+    unsafe fn read_clipboard_text(h: Handle) -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        if is_preview_process() || IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        if OpenClipboard(h) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let text = if handle != 0 {
+            let buffer = GlobalLock(handle).cast::<u16>();
+            if !buffer.is_null() {
+                let mut len = 0usize;
+                while len < 4096 && *buffer.add(len) != 0 {
+                    len += 1;
+                }
+                let result = String::from_utf16_lossy(std::slice::from_raw_parts(buffer, len));
+                GlobalUnlock(handle);
+                Some(result)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        text
+    }
+    unsafe fn maybe_autofill_github_url(h: Handle) {
+        if is_preview_process() || !text(h, C_GH_DL_URL).trim().is_empty() {
+            return;
+        }
+        let Some(raw) = read_clipboard_text(h) else {
+            return;
+        };
+        let Some((url, filename)) = crate::github_dl::extract_github_url(&raw) else {
+            return;
+        };
+        if let Some(app) = app() {
+            if *app.last_clipboard_url.borrow() == url {
+                return;
+            }
+            *app.last_clipboard_url.borrow_mut() = url.clone();
+        }
+        SetWindowTextW(GetDlgItem(h, C_GH_DL_URL as i32), wide(&url).as_ptr());
+        crate::github_dl::set_notice(
+            "已自动识别剪贴板 GitHub 链接",
+            &format!("目标文件：{filename} · 点击「开始下载」或「复制加速链接」。"),
+        );
+    }
+    unsafe fn reveal_download_target(h: Handle, explicit: Option<&Path>) {
+        let saved = explicit
+            .map(Path::to_path_buf)
+            .or_else(|| crate::github_dl::snapshot().saved_path)
+            .filter(|p| p.exists());
+        if let Some(path) = saved {
+            let arg = format!("/select,\"{}\"", path.display());
+            if ShellExecuteW(
+                h,
+                wide("open").as_ptr(),
+                wide("explorer.exe").as_ptr(),
+                wide(&arg).as_ptr(),
+                null(),
+                1,
+            ) <= 32
+            {
+                alert(h, "无法打开文件所在目录。");
+            }
+        } else {
+            match crate::github_dl::downloads_dir() {
+                Ok(dir) => {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if ShellExecuteW(
+                        h,
+                        wide("open").as_ptr(),
+                        wide(&dir.to_string_lossy()).as_ptr(),
+                        null(),
+                        null(),
+                        1,
+                    ) <= 32
+                    {
+                        alert(h, "无法打开下载目录。");
+                    }
+                }
+                Err(e) => alert(h, &e),
+            }
+        }
     }
     unsafe fn copy_diagnostics(h: Handle, app: &App) {
         let report = (app.diagnostics.report)();
@@ -3472,6 +3867,7 @@ mod win {
         const TPM_RIGHTALIGN: u32 = 0x08;
         const TPM_RIGHTBUTTON: u32 = 0x02;
         const TPM_RETURNCMD: u32 = 0x100;
+        const MF_SEPARATOR: u32 = 0x0800;
         const WM_NULL: u32 = 0;
         if let Some(app) = app() {
             let m = CreatePopupMenu();
@@ -3485,8 +3881,18 @@ mod win {
                 .unwrap_or_else(|_| "状态不可用".into());
             let panel_label = format!("打开面板 · {}", connection_heading(&status));
             AppendMenuW(m, 0, M_TRAY_PANEL, wide(&panel_label).as_ptr());
+            let cf_enabled = crate::cf::enabled();
+            let cf_rate = crate::cf::report()[1].clone();
+            let cf_page_label = if cf_enabled && !cf_rate.is_empty() && cf_rate != "—" {
+                format!("打开网络优选 · 优化率 {cf_rate}")
+            } else if cf_enabled {
+                "打开网络优选 · 已开启".into()
+            } else {
+                "打开网络优选 · 已关闭".into()
+            };
+            AppendMenuW(m, 0, M_TRAY_CF_PAGE, wide(&cf_page_label).as_ptr());
             AppendMenuW(m, 0, M_CHECK, wide("立即检查").as_ptr());
-            AppendMenuW(m, 0, M_SETTINGS, wide("设置").as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
             let (cf_on, gh_on) = crate::cf::scope();
             let scope_tag = match (cf_on, gh_on) {
                 (true, true) => "CF + GitHub",
@@ -3494,19 +3900,35 @@ mod win {
                 (false, true) => "GitHub",
                 (false, false) => "未选范围",
             };
-            let cf_label = if crate::cf::enabled() {
-                format!("网络优选（{scope_tag}）· 已成功 {} 次", crate::cf::count())
+            let cf_label = if cf_enabled {
+                format!("关闭网络优选（{scope_tag} · {} 次）", crate::cf::count())
             } else {
-                "网络优选 · 已关闭".into()
+                format!("开启网络优选（{scope_tag}）")
             };
             AppendMenuW(m, 0, M_CF, wide(&cf_label).as_ptr());
+            if cf_enabled {
+                let refresh_label = if crate::cf::refreshing() {
+                    "刷新优选测速（测速中…）"
+                } else {
+                    "刷新优选测速"
+                };
+                AppendMenuW(m, 0, M_CF_REFRESH, wide(refresh_label).as_ptr());
+            }
+            let detected =
+                read_clipboard_text(h).and_then(|raw| crate::github_dl::extract_github_url(&raw));
+            let gh_copy_label =
+                tray_clipboard_copy_label(detected.as_ref().map(|(_, name)| name.as_str()));
+            AppendMenuW(m, 0, M_TRAY_GH_COPY, wide(&gh_copy_label).as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
+            AppendMenuW(m, 0, M_SETTINGS, wide("认证设置").as_ptr());
             let analytics_label = if (app.analytics.enabled)() {
                 "匿名使用统计 · 已开启"
             } else {
                 "匿名使用统计 · 已关闭"
             };
             AppendMenuW(m, 0, M_ANALYTICS, wide(analytics_label).as_ptr());
-            AppendMenuW(m, 0, M_OPEN, wide("认证页面").as_ptr());
+            AppendMenuW(m, 0, M_OPEN, wide("打开认证页面").as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
             AppendMenuW(m, 0, M_QUIT, wide("退出").as_ptr());
             let right_aligned = GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0;
             let point = tray_menu_position(h, use_icon, right_aligned);
@@ -3524,10 +3946,57 @@ mod win {
             }
         }
     }
+    unsafe fn sync_tray_tip(
+        app: &App,
+        status: &str,
+        cf_enabled: bool,
+        cf_rate: &str,
+        cf_count: usize,
+        dl_active: bool,
+        dl_status: &str,
+    ) {
+        let tip = tray_tooltip_text(status, cf_enabled, cf_rate, cf_count, dl_active, dl_status);
+        {
+            let mut last = app.last_tray_tip.borrow_mut();
+            if *last == tip {
+                return;
+            }
+            *last = tip.clone();
+        }
+        let mut tray = app.tray.borrow_mut();
+        tray.flags = NIF_TIP | NIF_SHOWTIP;
+        copy_utf16(&tip, &mut tray.tip);
+        if !is_preview_process() && app.tray_available.get() {
+            Shell_NotifyIconW(NIM_MODIFY, &mut *tray);
+        }
+    }
+    unsafe fn show_tray_info(
+        app: &App,
+        title: &str,
+        body: &str,
+        info_flags: u32,
+        balloon_file: Option<PathBuf>,
+    ) {
+        *app.pending_balloon_file.borrow_mut() = balloon_file;
+        if is_preview_process() || !app.tray_available.get() {
+            return;
+        }
+        let mut tray = app.tray.borrow_mut();
+        tray.flags = NIF_TIP | NIF_SHOWTIP | NIF_INFO;
+        copy_utf16(title, &mut tray.info_title);
+        copy_utf16(body, &mut tray.info);
+        tray.info_flags = info_flags;
+        Shell_NotifyIconW(NIM_MODIFY, &mut *tray);
+    }
     unsafe fn refresh_cf(h: Handle) {
         let enabled = crate::cf::enabled();
         let (cf_on, gh_on) = crate::cf::scope();
-        for (id, checked) in [(C_CF_SCOPE_CF, cf_on), (C_CF_SCOPE_GH, gh_on)] {
+        for (id, checked) in [
+            (C_CF_SCOPE_CF, cf_on),
+            (C_CF_SCOPE_GH, gh_on),
+            (C_CF_RACE_UPSTREAM, crate::cf::race_upstream()),
+            (C_CF_ANYCAST_POOL, crate::cf::cf_anycast_pool()),
+        ] {
             let control = GetDlgItem(h, id as i32);
             let want = usize::from(checked);
             if SendMessageW(control, BM_GETCHECK, 0, 0) as usize != want {
@@ -3536,6 +4005,75 @@ mod win {
         }
         let [state, rate, stats, title, choice, detail] = crate::cf::report();
         let dl = crate::github_dl::snapshot();
+        let next_active = dl.active;
+        let next_progress = dl.progress_permille;
+        let pulse_step = if next_active && next_progress.is_none() {
+            GH_DL_PULSE_STEP = GH_DL_PULSE_STEP.wrapping_add(1) % 8;
+            true
+        } else {
+            GH_DL_PULSE_STEP = 0;
+            false
+        };
+        let bar_changed =
+            GH_DL_ACTIVE != next_active || GH_DL_PROGRESS != next_progress || pulse_step;
+        GH_DL_ACTIVE = next_active;
+        GH_DL_PROGRESS = next_progress;
+        if bar_changed && ACTIVE_PAGE == PAGE_CF && IsWindowVisible(h) != 0 {
+            let rect = dip_rect(214, 756, 500, 12, true);
+            InvalidateRect(h, &rect, 0);
+        }
+        if let Some(app) = app() {
+            let status = app.last_status.borrow().clone();
+            if ACTIVE_PAGE == PAGE_OVERVIEW && IsWindowVisible(h) != 0 {
+                let latencies = crate::cf::exit_latencies();
+                if app.last_exit_latencies.replace(latencies) != latencies {
+                    let adapters = (app.adapter_source)();
+                    let settings = app.settings.borrow();
+                    let badges = overview_link_badges(
+                        &status,
+                        &settings,
+                        &adapters,
+                        latencies.0,
+                        latencies.1,
+                    );
+                    drop(settings);
+                    *app.overview_badges.borrow_mut() = badges;
+                    let shift = if viewport_height(h) < COMPACT_OVERVIEW_HEIGHT {
+                        COMPACT_OVERVIEW_SHIFT
+                    } else {
+                        0
+                    };
+                    let y = OVERVIEW_NETWORK_TOP + HERO_EXTRA + OVERVIEW_NOTICE_SPACE - shift;
+                    let rect = dip_rect(330, y + 14, 386, 30, true);
+                    InvalidateRect(h, &rect, 0);
+                }
+            }
+            sync_tray_tip(
+                app,
+                &status,
+                enabled,
+                &rate,
+                crate::cf::count(),
+                dl.active,
+                &dl.status,
+            );
+            if dl.completed_seq > app.last_dl_completed_seq.get() {
+                app.last_dl_completed_seq.set(dl.completed_seq);
+                let name = dl.completed_name.as_deref().unwrap_or("GitHub 文件");
+                show_tray_info(
+                    app,
+                    "GitHub 下载完成",
+                    &format!("{name} 已保存到「下载」目录，点击查看文件。"),
+                    1,
+                    dl.saved_path.clone(),
+                );
+            }
+        }
+        let open_label = if dl.saved_path.as_ref().is_some_and(|p| p.exists()) {
+            "定位文件"
+        } else {
+            "打开下载目录"
+        };
         for (id, label) in [
             (C_CF_STATE, state.as_str()),
             (C_CF_RATE, rate.as_str()),
@@ -3552,6 +4090,14 @@ mod win {
                 },
             ),
             (
+                M_CF_REFRESH,
+                if crate::cf::refreshing() {
+                    "测速中…"
+                } else {
+                    "刷新测速"
+                },
+            ),
+            (
                 M_GH_DL_START,
                 if dl.active {
                     "取消下载"
@@ -3559,17 +4105,23 @@ mod win {
                     "开始下载"
                 },
             ),
+            (M_GH_DL_OPEN, open_label),
             (C_GH_DL_STATUS, dl.status.as_str()),
             (C_GH_DL_DETAIL, dl.detail.as_str()),
         ] {
             if text(h, id) != label {
                 let control = GetDlgItem(h, id as i32);
                 SetWindowTextW(control, wide(label).as_ptr());
-                InvalidateRect(
-                    control,
-                    null(),
-                    i32::from(!matches!(id, M_CF | M_GH_DL_START)),
-                );
+                if control_has_visible_style(control) && IsWindowVisible(h) != 0 {
+                    InvalidateRect(
+                        control,
+                        null(),
+                        i32::from(!matches!(
+                            id,
+                            M_CF | M_CF_REFRESH | M_GH_DL_START | M_GH_DL_OPEN
+                        )),
+                    );
+                }
             }
         }
     }
@@ -3587,18 +4139,25 @@ mod win {
             let notify = should_notify(&previous, &status);
             *previous = status.clone();
             drop(previous);
+            let hwnd = app.tray.borrow().hwnd;
+            SetWindowTextW(GetDlgItem(hwnd, C_STATUS as i32), wide(&status).as_ptr());
+            update_overview(hwnd);
+            let dl = crate::github_dl::snapshot();
+            let rate = crate::cf::report()[1].clone();
+            let tip = tray_tooltip_text(
+                &status,
+                crate::cf::enabled(),
+                &rate,
+                crate::cf::count(),
+                dl.active,
+                &dl.status,
+            );
+            *app.last_tray_tip.borrow_mut() = tip.clone();
             let mut tray = app.tray.borrow_mut();
-            SetWindowTextW(
-                GetDlgItem(tray.hwnd, C_STATUS as i32),
-                wide(&status).as_ptr(),
-            );
-            update_overview(tray.hwnd);
             tray.flags = NIF_TIP | NIF_SHOWTIP | if notify { NIF_INFO } else { 0 };
-            copy_utf16(
-                &format!("校园网守护 · {}", connection_heading(&status)),
-                &mut tray.tip,
-            );
+            copy_utf16(&tip, &mut tray.tip);
             if notify {
+                app.pending_balloon_file.borrow_mut().take();
                 copy_utf16("校园网守护", &mut tray.info_title);
                 copy_utf16(&status, &mut tray.info);
                 tray.info_flags = 2;
@@ -4106,6 +4665,59 @@ mod win {
                 theme::SURFACE,
                 theme::SURFACE_BORDER,
             );
+            if let Some(app) = app() {
+                let badges = app.overview_badges.borrow().clone();
+                let pad_x = scale_for_dpi(8, UI_DPI);
+                let dot_size = scale_for_dpi(6, UI_DPI).max(4);
+                let dot_gap = scale_for_dpi(5, UI_DPI);
+                let pill_gap = scale_for_dpi(8, UI_DPI);
+                let pill_h = scale_for_dpi(22, UI_DPI);
+                let top = scale_for_dpi(y + 18, UI_DPI) - SCROLL_OFFSET;
+                let min_left = scale_for_dpi(PANEL_WIDTH.x(336), UI_DPI);
+                let mut right = scale_for_dpi(PANEL_WIDTH.x(712), UI_DPI);
+                for badge in [badges[1].clone(), badges[0].clone()] {
+                    let (bg, fg) = match badge.tone {
+                        LinkBadgeTone::Online => (theme::BADGE_OK_BG, theme::BADGE_OK_TEXT),
+                        LinkBadgeTone::Working => (theme::PRIMARY_SUBTLE, theme::PRIMARY),
+                        LinkBadgeTone::Attention => (theme::BADGE_WARN_BG, theme::BADGE_WARN_TEXT),
+                        LinkBadgeTone::Muted => (theme::BADGE_MUTED_BG, theme::BADGE_MUTED_TEXT),
+                    };
+                    let old_font = SelectObject(dc, SMALL_FONT);
+                    let text_w = single_line_width(dc, &badge.label);
+                    SelectObject(dc, old_font);
+                    let pill_w = pad_x + dot_size + dot_gap + text_w + pad_x;
+                    let left = right - pill_w;
+                    if left < min_left {
+                        break;
+                    }
+                    let pill_rect = Rect {
+                        left,
+                        top,
+                        right,
+                        bottom: top + pill_h,
+                    };
+                    rounded(dc, &pill_rect, 11, bg, bg);
+                    let dot_x = left + pad_x;
+                    let dot_y = top + (pill_h - dot_size) / 2;
+                    let dot_brush = CreateSolidBrush(fg);
+                    let dot_pen = CreatePen(0, 1, fg);
+                    let old_brush = SelectObject(dc, dot_brush);
+                    let old_pen = SelectObject(dc, dot_pen);
+                    Ellipse(dc, dot_x, dot_y, dot_x + dot_size, dot_y + dot_size);
+                    SelectObject(dc, old_brush);
+                    SelectObject(dc, old_pen);
+                    DeleteObject(dot_brush);
+                    DeleteObject(dot_pen);
+                    let text_rect = Rect {
+                        left: dot_x + dot_size + dot_gap,
+                        top,
+                        right: right - pad_x,
+                        bottom: top + pill_h,
+                    };
+                    paint_label(dc, &badge.label, text_rect, SMALL_FONT, fg, 0x24);
+                    right = left - pill_gap;
+                }
+            }
         } else if ACTIVE_PAGE == PAGE_CF {
             rounded(
                 dc,
@@ -4116,22 +4728,53 @@ mod win {
             );
             rounded(
                 dc,
-                &dip_rect(192, 316, 544, 188, true),
+                &dip_rect(192, 376, 544, 188, true),
                 12,
                 theme::SURFACE,
                 theme::SURFACE_BORDER,
             );
             rounded(
                 dc,
-                &dip_rect(192, 520, 544, 240, true),
+                &dip_rect(192, 580, 544, 266, true),
                 12,
                 theme::SURFACE,
                 theme::SURFACE_BORDER,
             );
-            let bounds = dip_rect(216, 598, 496, 40, true);
+            let bounds = dip_rect(216, 658, 496, 40, true);
             rounded(dc, &bounds, 8, theme::SURFACE, theme::CONTROL_BORDER);
             if GetFocus() == GetDlgItem(h, C_GH_DL_URL as i32) {
                 focus_outline(dc, &bounds, 8, theme::FOCUS);
+            }
+            let bar_track = dip_rect(216, 758, 496, 8, true);
+            rounded(
+                dc,
+                &bar_track,
+                4,
+                theme::PAGE_SCROLL_TRACK,
+                theme::PAGE_SCROLL_TRACK,
+            );
+            if let Some(permille) = GH_DL_PROGRESS {
+                if permille > 0 {
+                    let fill_w = ((496 * permille as i32) / 1000).clamp(8, 496);
+                    rounded(
+                        dc,
+                        &dip_rect(216, 758, fill_w, 8, true),
+                        4,
+                        theme::PRIMARY,
+                        theme::PRIMARY,
+                    );
+                }
+            } else if GH_DL_ACTIVE {
+                let step = i32::from(GH_DL_PULSE_STEP % 8);
+                let pos = if step <= 4 { step } else { 8 - step };
+                let pill_x = 216 + pos * ((496 - 112) / 4);
+                rounded(
+                    dc,
+                    &dip_rect(pill_x, 758, 112, 8, true),
+                    4,
+                    theme::PRIMARY,
+                    theme::PRIMARY,
+                );
             }
         } else if ACTIVE_PAGE == PAGE_DIAGNOSTICS {
             rounded(
@@ -4389,6 +5032,7 @@ mod win {
                 C_DIAGNOSTICS_HISTORY
                     | C_DIAGNOSTICS_COPY
                     | M_GH_DL_START
+                    | M_GH_DL_PASTE
                     | M_GH_DL_COPY
                     | M_GH_DL_OPEN
             ) || C_RECOVERY_ACTION.contains(&id)
@@ -4781,7 +5425,9 @@ mod win {
                         | C_NAV_DIAGNOSTICS
                         | C_NAV_CF
                         | M_CF
+                        | M_CF_REFRESH
                         | M_GH_DL_START
+                        | M_GH_DL_PASTE
                         | M_GH_DL_COPY
                         | M_GH_DL_OPEN
                         | C_NAV_SETTINGS
@@ -4843,6 +5489,8 @@ mod win {
                         | C_CF_SUBTITLE
                         | C_CF_SCOPE_CF
                         | C_CF_SCOPE_GH
+                        | C_CF_RACE_UPSTREAM
+                        | C_CF_ANYCAST_POOL
                         | C_DIAGNOSTICS_TITLE
                         | C_FORM_SUBTITLE
                         | C_FOOTER
@@ -4891,7 +5539,10 @@ mod win {
             WM_CTLCOLORBTN if !HIGH_CONTRAST => {
                 let id = GetDlgCtrlID(l as Handle) as usize;
                 SetTextColor(w as Handle, theme::TEXT_PRIMARY);
-                if matches!(id, C_CF_SCOPE_CF | C_CF_SCOPE_GH) {
+                if matches!(
+                    id,
+                    C_CF_SCOPE_CF | C_CF_SCOPE_GH | C_CF_RACE_UPSTREAM | C_CF_ANYCAST_POOL
+                ) {
                     SetBkColor(w as Handle, theme::BACKGROUND);
                     BACKGROUND_BRUSH
                 } else {
@@ -4948,6 +5599,13 @@ mod win {
                 }
                 0
             }
+            WM_ACTIVATE => {
+                if (w & 0xffff) != 0 && ACTIVE_PAGE == PAGE_CF {
+                    maybe_autofill_github_url(h);
+                    refresh_cf(h);
+                }
+                DefWindowProcW(h, m, w, l)
+            }
             WM_POWERBROADCAST => {
                 if w == 4 || w == 18 || w == 7 {
                     if let Some(app) = app() {
@@ -4981,6 +5639,16 @@ mod win {
                 match tray_action(w, l) {
                     Some(TrayAction::Open) => open_panel(h, PAGE_OVERVIEW),
                     Some(TrayAction::Menu { use_icon }) => menu(h, use_icon),
+                    Some(TrayAction::BalloonClick) => {
+                        if let Some(path) = app()
+                            .and_then(|state| state.pending_balloon_file.borrow_mut().take())
+                            .filter(|p| p.exists())
+                        {
+                            reveal_download_target(h, Some(&path));
+                        } else {
+                            open_panel(h, PAGE_OVERVIEW);
+                        }
+                    }
                     None => {}
                 }
                 0
@@ -5011,6 +5679,7 @@ mod win {
                     C_NAV_OVERVIEW => show_page(h, PAGE_OVERVIEW),
                     C_NAV_DIAGNOSTICS => show_page(h, PAGE_DIAGNOSTICS),
                     M_TRAY_PANEL => open_panel(h, PAGE_OVERVIEW),
+                    M_TRAY_CF_PAGE => open_panel(h, PAGE_CF),
                     C_NAV_CF => show_page(h, PAGE_CF),
                     C_NAV_SETTINGS => show_page(h, PAGE_SETTINGS),
                     C_AUTHOR => {
@@ -5113,6 +5782,50 @@ mod win {
                         }
                         refresh_cf(h);
                     }
+                    M_CF_REFRESH if notification == 0 => {
+                        if let Err(e) = crate::cf::refresh() {
+                            alert(h, &e);
+                        }
+                        refresh_cf(h);
+                    }
+                    M_TRAY_GH_COPY if notification == 0 => {
+                        if let Some((url, _)) = read_clipboard_text(h)
+                            .and_then(|raw| crate::github_dl::extract_github_url(&raw))
+                        {
+                            match crate::github_dl::accelerated_command(&url) {
+                                Ok((cmd, note)) => {
+                                    if is_preview_process() || copy_to_clipboard(h, &cmd) {
+                                        crate::github_dl::set_notice(&note, &cmd);
+                                        if let Some(app) = app() {
+                                            show_tray_info(app, &note, &cmd, 1, None);
+                                        }
+                                    } else if let Some(app) = app() {
+                                        show_tray_info(
+                                            app,
+                                            "复制失败",
+                                            "无法写入系统剪贴板，请重试。",
+                                            2,
+                                            None,
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(app) = app() {
+                                        show_tray_info(app, "无法生成加速链接", &e, 2, None);
+                                    }
+                                }
+                            }
+                        } else if let Some(app) = app() {
+                            show_tray_info(
+                                app,
+                                "未检测到 GitHub 链接",
+                                "请先复制 GitHub 文件或仓库链接，再点击此项。",
+                                1,
+                                None,
+                            );
+                        }
+                        refresh_cf(h);
+                    }
                     id if notification == 0 && matches!(id, C_CF_SCOPE_CF | C_CF_SCOPE_GH) => {
                         let cf_on =
                             SendMessageW(GetDlgItem(h, C_CF_SCOPE_CF as i32), BM_GETCHECK, 0, 0)
@@ -5123,6 +5836,26 @@ mod win {
                         if let Err(e) = crate::cf::set_scope(cf_on, gh_on) {
                             alert(h, &e);
                         }
+                        refresh_cf(h);
+                    }
+                    C_CF_RACE_UPSTREAM if notification == 0 => {
+                        let checked = SendMessageW(
+                            GetDlgItem(h, C_CF_RACE_UPSTREAM as i32),
+                            BM_GETCHECK,
+                            0,
+                            0,
+                        ) != 0;
+                        crate::cf::set_race_upstream(checked);
+                        refresh_cf(h);
+                    }
+                    C_CF_ANYCAST_POOL if notification == 0 => {
+                        let checked = SendMessageW(
+                            GetDlgItem(h, C_CF_ANYCAST_POOL as i32),
+                            BM_GETCHECK,
+                            0,
+                            0,
+                        ) != 0;
+                        crate::cf::set_cf_anycast_pool(checked);
                         refresh_cf(h);
                     }
                     M_GH_DL_START if notification == 0 => {
@@ -5155,43 +5888,29 @@ mod win {
                         }
                         refresh_cf(h);
                     }
+                    M_GH_DL_PASTE if notification == 0 => {
+                        if let Some((url, filename)) = read_clipboard_text(h)
+                            .and_then(|raw| crate::github_dl::extract_github_url(&raw))
+                        {
+                            if let Some(app) = app() {
+                                *app.last_clipboard_url.borrow_mut() = url.clone();
+                            }
+                            SetWindowTextW(GetDlgItem(h, C_GH_DL_URL as i32), wide(&url).as_ptr());
+                            crate::github_dl::set_notice(
+                                "已填入剪贴板链接",
+                                &format!("目标文件：{filename}"),
+                            );
+                        } else {
+                            crate::github_dl::set_notice(
+                                "剪贴板中未检测到 GitHub 链接",
+                                "请先复制 Release、Raw、源码包或仓库主页链接。",
+                            );
+                        }
+                        refresh_cf(h);
+                    }
                     M_GH_DL_OPEN if notification == 0 => {
                         if !is_preview_process() {
-                            let saved = crate::github_dl::snapshot()
-                                .saved_path
-                                .filter(|p| p.exists());
-                            if let Some(path) = saved {
-                                let arg = format!("/select,\"{}\"", path.display());
-                                if ShellExecuteW(
-                                    h,
-                                    wide("open").as_ptr(),
-                                    wide("explorer.exe").as_ptr(),
-                                    wide(&arg).as_ptr(),
-                                    null(),
-                                    1,
-                                ) <= 32
-                                {
-                                    alert(h, "无法打开文件所在目录。");
-                                }
-                            } else {
-                                match crate::github_dl::downloads_dir() {
-                                    Ok(dir) => {
-                                        let _ = std::fs::create_dir_all(&dir);
-                                        if ShellExecuteW(
-                                            h,
-                                            wide("open").as_ptr(),
-                                            wide(&dir.to_string_lossy()).as_ptr(),
-                                            null(),
-                                            null(),
-                                            1,
-                                        ) <= 32
-                                        {
-                                            alert(h, "无法打开下载目录。");
-                                        }
-                                    }
-                                    Err(e) => alert(h, &e),
-                                }
-                            }
+                            reveal_download_target(h, None);
                         }
                     }
                     M_ANALYTICS => {
@@ -5466,34 +6185,34 @@ mod win {
                 (C_CF_TITLE, "网络优选与加速", 192, 24, 544, 32),
                 (
                     C_CF_SUBTITLE,
-                    "优化率为同轮建连耗时降幅，不代表下载带宽同比提升；受阻域名自动走原代理。",
+                    "优化率为同轮握手降幅，不代表带宽同比提升；受阻域名自动回退。",
                     192,
-                    60,
+                    58,
                     544,
-                    24,
+                    30,
                 ),
                 (C_CF_LABEL, "优化状态", 216, 116, 252, 20),
                 (C_CF_STATE, "已关闭", 216, 142, 252, 36),
                 (C_CF_RATE_LABEL, "优化率", 500, 116, 212, 20),
                 (C_CF_RATE, "—", 500, 142, 212, 36),
                 (C_CF_STATS, "", 216, 188, 496, 44),
-                (C_CF_SCOPE, "", 216, 336, 496, 26),
-                (C_CF_HELP, "", 216, 372, 496, 44),
-                (C_CF_NOTE, "", 216, 424, 496, 68),
-                (C_GH_DL_TITLE, "GitHub 下载加速", 216, 540, 496, 24),
+                (C_CF_SCOPE, "", 216, 396, 496, 26),
+                (C_CF_HELP, "", 216, 432, 496, 44),
+                (C_CF_NOTE, "", 216, 484, 496, 68),
+                (C_GH_DL_TITLE, "GitHub 下载加速", 216, 600, 496, 24),
                 (
                     C_GH_DL_HINT,
-                    "支持 Release、源码包、Raw 文件或仓库地址，自动测速选镜像并多线程下载。",
+                    "支持 Release、Raw、源码与仓库，自动测速多线程下载。",
                     216,
-                    568,
+                    628,
                     496,
-                    20,
+                    22,
                 ),
                 (
                     C_GH_DL_STATUS,
                     "就绪 · 文件将保存到「下载」目录。",
                     216,
-                    698,
+                    774,
                     496,
                     20,
                 ),
@@ -5501,9 +6220,9 @@ mod win {
                     C_GH_DL_DETAIL,
                     "粘贴链接后可直接多线程下载，或一键复制镜像链接 / git clone 命令。",
                     216,
-                    722,
+                    798,
                     496,
-                    32,
+                    36,
                 ),
             ] {
                 control(h, "STATIC", caption, 0, x, y, width, height, id);
@@ -5515,31 +6234,64 @@ mod win {
                 WS_TABSTOP | button_style,
                 192,
                 256,
-                144,
+                116,
                 40,
                 M_CF,
             );
             control(
                 h,
                 "BUTTON",
+                "刷新测速",
+                WS_TABSTOP | button_style,
+                318,
+                256,
+                112,
+                40,
+                M_CF_REFRESH,
+            );
+            control(
+                h,
+                "BUTTON",
                 "Cloudflare 优选",
                 WS_TABSTOP | 3 | 0x2000,
-                356,
+                446,
                 265,
-                168,
+                146,
                 22,
                 C_CF_SCOPE_CF,
             );
             control(
                 h,
                 "BUTTON",
-                "GitHub 访问优选",
+                "GitHub 优选",
                 WS_TABSTOP | 3 | 0x2000,
-                532,
+                600,
                 265,
-                180,
+                136,
                 22,
                 C_CF_SCOPE_GH,
+            );
+            control(
+                h,
+                "BUTTON",
+                "共存速度优先：与原代理同步竞速（否则直连优先省流量）",
+                WS_TABSTOP | 3 | 0x2000,
+                192,
+                306,
+                544,
+                24,
+                C_CF_RACE_UPSTREAM,
+            );
+            control(
+                h,
+                "BUTTON",
+                "Cloudflare 公共节点池（进阶）：补充优选 IP，异常自动排除",
+                WS_TABSTOP | 3 | 0x2000,
+                192,
+                334,
+                544,
+                24,
+                C_CF_ANYCAST_POOL,
             );
             control(
                 h,
@@ -5547,7 +6299,7 @@ mod win {
                 "",
                 WS_TABSTOP | 0x80,
                 228,
-                606,
+                666,
                 472,
                 24,
                 C_GH_DL_URL,
@@ -5565,19 +6317,30 @@ mod win {
                 "开始下载",
                 WS_TABSTOP | button_style,
                 216,
-                650,
-                124,
+                710,
+                108,
                 36,
                 M_GH_DL_START,
             );
             control(
                 h,
                 "BUTTON",
+                "粘贴剪贴板",
+                WS_TABSTOP | button_style,
+                334,
+                710,
+                112,
+                36,
+                M_GH_DL_PASTE,
+            );
+            control(
+                h,
+                "BUTTON",
                 "复制加速链接",
                 WS_TABSTOP | button_style,
-                352,
-                650,
-                136,
+                456,
+                710,
+                124,
                 36,
                 M_GH_DL_COPY,
             );
@@ -5586,9 +6349,9 @@ mod win {
                 "BUTTON",
                 "打开下载目录",
                 WS_TABSTOP | button_style,
-                500,
-                650,
-                120,
+                590,
+                710,
+                122,
                 36,
                 M_GH_DL_OPEN,
             );
@@ -5703,7 +6466,7 @@ mod win {
                 0,
                 216,
                 340,
-                496,
+                116,
                 20,
                 C_NETWORK_LABEL,
             );
@@ -6033,6 +6796,21 @@ mod win {
                 gate,
                 request_route_elevation,
                 route_elevation: RefCell::new(None),
+                last_dl_completed_seq: Cell::new(0),
+                pending_balloon_file: RefCell::new(None),
+                last_clipboard_url: RefCell::new(String::new()),
+                last_tray_tip: RefCell::new(String::new()),
+                overview_badges: RefCell::new([
+                    LinkBadge {
+                        label: "Wi-Fi 检测中".into(),
+                        tone: LinkBadgeTone::Working,
+                    },
+                    LinkBadge {
+                        label: "以太网 检测中".into(),
+                        tone: LinkBadgeTone::Working,
+                    },
+                ]),
+                last_exit_latencies: Cell::new((None, None)),
             });
             APP = &*state;
             SetWindowTextW(

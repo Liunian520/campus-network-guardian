@@ -56,6 +56,7 @@ pub(super) struct Choice {
 pub(super) enum FallbackKind {
     Connect,
     TlsBlocked,
+    UpstreamFaster(Duration),
 }
 
 #[derive(Debug)]
@@ -322,6 +323,14 @@ impl Results {
             )
         } else {
             match &self.last {
+                Some(Outcome::Fallback(FallbackKind::UpstreamFaster(handshake))) => (
+                    "智能择优中",
+                    format!("原代理更快（握手 {}），已优先选用", ms(*handshake)),
+                    "共存速度优先模式下，本次原代理比直连更快完成 TLS 握手，已自动选用原代理。"
+                        .into(),
+                    "未封禁该域名的直连候选，下次连接仍会同步竞速；如需节省代理流量，可取消勾选上方「共存速度优先」。"
+                        .into(),
+                ),
                 Some(Outcome::Fallback(FallbackKind::TlsBlocked)) => (
                     "智能分流中",
                     "受阻域名已无缝转交原代理".into(),
@@ -401,6 +410,21 @@ mod tests {
         assert_eq!(r.completed(), 3);
         assert_eq!(r.display(0, true, true)[1], "+44.2%");
         assert_eq!(r.pending, 0);
+    }
+
+    #[test]
+    fn upstream_faster_reports_smart_racing_without_error_wording() {
+        let results = Mutex::new(Results::default());
+        Attempt::new(&results).finish(Outcome::Fallback(FallbackKind::UpstreamFaster(
+            Duration::from_millis(64),
+        )));
+        let report = results.lock().unwrap().display(0, true, true);
+        assert_eq!(report[0], "智能择优中");
+        assert!(report[3].contains("原代理更快"));
+        assert!(report[3].contains("64 ms"));
+        assert!(!report[0].contains("回退"));
+        assert!(!report[0].contains("失败"));
+        assert!(report[5].contains("未封禁该域名的直连候选"));
     }
 
     #[test]

@@ -151,6 +151,9 @@ PAIRS = [
     Pair("page scrollbar hover thumb / track", "PAGE_SCROLL_THUMB_HOVER", "PAGE_SCROLL_TRACK", 3.0),
     Pair("page scrollbar pressed thumb / track", "PAGE_SCROLL_THUMB_PRESSED", "PAGE_SCROLL_TRACK", 3.0),
     Pair("page scrollbar focus / track", "FOCUS", "PAGE_SCROLL_TRACK", 3.0),
+    Pair("badge ok", "BADGE_OK_TEXT", "BADGE_OK_BG", 4.5),
+    Pair("badge warn", "BADGE_WARN_TEXT", "BADGE_WARN_BG", 4.5),
+    Pair("badge muted", "BADGE_MUTED_TEXT", "BADGE_MUTED_BG", 4.5),
     Pair("decorative card outline", "SURFACE_BORDER", "SURFACE", None),
     Pair("disabled label (exempt)", "DISABLED_TEXT", "DISABLED_SURFACE", None),
 ]
