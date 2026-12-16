@@ -1393,6 +1393,7 @@ mod tests {
             content_range,
             content_length: Some(data.len() as u64),
             content_encoding: Some("identity".into()),
+            content_type: None,
             reader: Box::new(Cursor::new(data)),
         }
     }
@@ -1979,6 +1980,7 @@ mod tests {
             content_range: None,
             content_length: Some(0),
             content_encoding: None,
+            content_type: None,
             reader: Box::new(Cursor::new(Vec::new())),
         }
     }

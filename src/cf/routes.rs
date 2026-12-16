@@ -55,7 +55,10 @@ pub(super) struct Path {
 }
 impl Path {
     fn dial(self) -> io::Result<TcpStream> {
-        let timeout = Duration::from_secs(3);
+        self.dial_timeout(Duration::from_secs(3))
+    }
+
+    fn dial_timeout(self, timeout: Duration) -> io::Result<TcpStream> {
         #[cfg(windows)]
         if let Route::Physical { index, source, .. } = self.route {
             use socket2::{Domain, Protocol, Socket, Type};
@@ -88,10 +91,10 @@ struct Stats {
 }
 impl Stats {
     fn score(&self, neutral: u64) -> u64 {
-        self.tcp + self.jitter + self.failures + self.response.unwrap_or(neutral) / 4
+        self.tcp + self.jitter + self.failures + self.response.unwrap_or(neutral)
     }
     fn stable(&self) -> bool {
-        self.failures == 0 && self.jitter < 25 && self.response.is_some_and(|v| v < 800)
+        self.failures == 0 && self.jitter < 35 && self.response.is_some_and(|v| v < 600)
     }
 }
 struct Plan {
@@ -151,18 +154,71 @@ impl Planner {
             }
         }
     }
-    fn plan(&mut self, addresses: Vec<SocketAddr>, exits: &[Route], load: usize) -> Plan {
+    pub fn transfer_feedback(&mut self, path: Path, stalled: bool, slow_ms: Option<u64>) {
+        if stalled {
+            let s = self.stats.entry(path).or_insert(Stats {
+                seen: Instant::now(),
+                tcp: 500,
+                jitter: 0,
+                failures: 600,
+                response: Some(2000),
+            });
+            s.seen = Instant::now();
+            s.failures = s.failures.max(600);
+            s.response = Some(2000);
+        } else if let Some(extra_ms) = slow_ms {
+            if let Some(s) = self.stats.get_mut(&path) {
+                s.seen = Instant::now();
+                let capped = extra_ms.min(2000);
+                s.response = Some((s.response.unwrap_or(capped) + capped) / 2);
+            }
+        }
+    }
+    fn plan(
+        &mut self,
+        addresses: Vec<SocketAddr>,
+        exits: &[Route],
+        load: usize,
+        force_physical: bool,
+    ) -> Plan {
         self.stats
-            .retain(|_, s| s.seen.elapsed() < Duration::from_secs(90));
-        let mut paths = Vec::new();
+            .retain(|_, s| s.seen.elapsed() < Duration::from_secs(120));
+        let is_physical = |addr: SocketAddr| {
+            addr.is_ipv4()
+                && !addr.ip().is_loopback()
+                && (force_physical || cloudflare(addr.ip()))
+                && !exits.is_empty()
+        };
+        let baseline_physical = addresses.first().is_some_and(|&a| is_physical(a));
+        let mut physical_addrs = Vec::new();
+        let mut system_paths = Vec::new();
         for addr in addresses {
-            if addr.is_ipv4() && cloudflare(addr.ip()) && !exits.is_empty() {
-                paths.extend(exits.iter().map(|&route| Path { addr, route }));
+            if is_physical(addr) {
+                physical_addrs.push(addr);
             } else {
-                paths.push(Path {
+                system_paths.push(Path {
                     addr,
                     route: Route::System,
                 });
+            }
+        }
+        // Interleave unique IPs across available exits in wave 0 so the first wave tests both
+        // distinct servers and distinct NICs, while keeping `(addresses[0], exits[0])` at index 0.
+        let mut paths = Vec::new();
+        if !baseline_physical {
+            paths.extend(system_paths.iter().copied());
+        }
+        if !physical_addrs.is_empty() {
+            for offset in 0..exits.len() {
+                for (k, &addr) in physical_addrs.iter().enumerate() {
+                    paths.push(Path {
+                        addr,
+                        route: exits[(k + offset) % exits.len()],
+                    });
+                }
+                if offset == 0 && baseline_physical && !system_paths.is_empty() {
+                    paths.extend(system_paths.iter().copied());
+                }
             }
         }
         // Keep the first DNS address on the preferred exit as a same-round reference.
@@ -187,6 +243,12 @@ impl Planner {
         });
         let mut width = paths.len().min(if load >= 64 {
             2
+        } else if force_physical {
+            if cached {
+                2
+            } else {
+                3
+            }
         } else if degraded {
             6
         } else if cached {
@@ -197,10 +259,13 @@ impl Planner {
         let delays = paths
             .iter()
             .filter_map(|p| {
-                Some((
-                    *p,
-                    (self.stats.get(p)?.score(neutral).saturating_sub(score) / 2).min(35),
-                ))
+                let s = self.stats.get(p)?;
+                let delay = if s.failures >= 500 {
+                    250
+                } else {
+                    (s.score(neutral).saturating_sub(score) / 2).min(150)
+                };
+                Some((*p, delay))
             })
             .collect();
         if paths.len() > 1 {
@@ -233,12 +298,223 @@ pub(super) struct Winner {
     pub count: usize,
 }
 
+pub(super) struct TlsWinner {
+    pub stream: TcpStream,
+    pub first_bytes: Vec<u8>,
+    pub tcp: Duration,
+    pub tls: Duration,
+    pub handshake: Duration,
+    pub path: Path,
+    pub reference: Arc<Baseline>,
+    pub cached: bool,
+    pub count: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TlsRaceFailure {
+    pub any_tcp: bool,
+    pub saw_rst_or_alert: bool,
+    pub alert_bytes: Option<Vec<u8>>,
+}
+
 impl Service {
-    pub(super) fn race(self: &Arc<Self>, addresses: Vec<SocketAddr>) -> io::Result<Winner> {
+    pub(super) fn race_tls(
+        self: &Arc<Self>,
+        addresses: Vec<SocketAddr>,
+        force_physical: bool,
+        client_hello: &[u8],
+        has_fallback: bool,
+    ) -> Result<TlsWinner, TlsRaceFailure> {
         let plan = {
             let mut planner = self.planner.lock().unwrap();
             let exits = planner.exits();
-            planner.plan(addresses, &exits, self.pending.load(Ordering::Relaxed))
+            planner.plan(
+                addresses,
+                &exits,
+                self.pending.load(Ordering::Relaxed),
+                force_physical,
+            )
+        };
+        let Some(&first) = plan.paths.first() else {
+            return Err(TlsRaceFailure::default());
+        };
+        let reference = Arc::new(Baseline::new(first.addr.ip(), first.route));
+        let (tx, rx) = mpsc::channel();
+        let plan = Arc::new(plan);
+        let next = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let any_tcp = Arc::new(AtomicBool::new(false));
+        let saw_rst_or_alert = Arc::new(AtomicBool::new(false));
+        let alert_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let client_hello: Arc<[u8]> = Arc::from(client_hello);
+        let deadline =
+            Instant::now() + Duration::from_millis(if has_fallback { 2200 } else { 6000 });
+        let dial_cap = Duration::from_millis(if has_fallback { 1800 } else { 3000 });
+
+        for _ in 0..plan.width {
+            if self
+                .pending
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < 128).then_some(n + 1)
+                })
+                .is_err()
+            {
+                break;
+            }
+            let (tx, svc, reference, plan, next, finished) = (
+                tx.clone(),
+                self.clone(),
+                reference.clone(),
+                plan.clone(),
+                next.clone(),
+                finished.clone(),
+            );
+            let (client_hello, any_tcp, saw_rst_or_alert, alert_bytes) = (
+                client_hello.clone(),
+                any_tcp.clone(),
+                saw_rst_or_alert.clone(),
+                alert_bytes.clone(),
+            );
+            if thread::Builder::new()
+                .spawn(move || {
+                    while !finished.load(Ordering::Acquire) && !svc.stop.load(Ordering::Relaxed) {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem <= Duration::from_millis(50) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&path) = plan.paths.get(i) else {
+                            break;
+                        };
+                        let start = Instant::now();
+                        let Ok(mut stream) = path.dial_timeout(rem.min(dial_cap)) else {
+                            if i == 0 {
+                                let _ = reference.elapsed.set(None);
+                            }
+                            svc.planner.lock().unwrap().sample(path, None);
+                            continue;
+                        };
+                        let tcp = start.elapsed();
+                        any_tcp.store(true, Ordering::Relaxed);
+                        svc.planner
+                            .lock()
+                            .unwrap()
+                            .sample(path, Some(tcp.as_millis() as u64));
+                        let _ = stream.set_nodelay(true);
+
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem <= Duration::from_millis(20) {
+                            if i == 0 {
+                                let _ = reference.elapsed.set(None);
+                            }
+                            continue;
+                        }
+                        let _ = stream.set_write_timeout(Some(rem.min(Duration::from_secs(2))));
+                        let tls_start = Instant::now();
+                        if stream.write_all(&client_hello).is_err() {
+                            saw_rst_or_alert.store(true, Ordering::Relaxed);
+                            svc.planner.lock().unwrap().response(path, None);
+                            if i == 0 {
+                                let _ = reference.elapsed.set(None);
+                            }
+                            continue;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        let _ = stream.set_read_timeout(Some(rem.max(Duration::from_millis(50))));
+                        let mut buf = [0u8; 8192];
+                        let first_resp = stream.read(&mut buf);
+                        let tls = tls_start.elapsed();
+                        let handshake = start.elapsed();
+                        let ok = matches!(first_resp, Ok(n) if n > 0 && buf[0] != 21);
+                        svc.planner
+                            .lock()
+                            .unwrap()
+                            .response(path, ok.then_some(tls));
+                        if i == 0 {
+                            let _ = reference.elapsed.set(ok.then_some(handshake));
+                        }
+                        if !ok {
+                            let is_timeout = matches!(
+                                &first_resp,
+                                Err(e)
+                                    if e.kind() == io::ErrorKind::TimedOut
+                                        || e.kind() == io::ErrorKind::WouldBlock
+                            );
+                            if !is_timeout {
+                                saw_rst_or_alert.store(true, Ordering::Relaxed);
+                            }
+                            if let Ok(n) = first_resp {
+                                if n > 0 && buf[0] == 21 {
+                                    let mut guard = alert_bytes.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(buf[..n].to_vec());
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let n = first_resp.unwrap();
+                        if plan.width > 1 && !finished.load(Ordering::Acquire) {
+                            if let Some(&delay_ms) = plan.delays.get(&path) {
+                                if delay_ms > 0 {
+                                    let rem_before_deadline = deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .saturating_sub(Duration::from_millis(50));
+                                    let pause =
+                                        Duration::from_millis(delay_ms).min(rem_before_deadline);
+                                    if !pause.is_zero() {
+                                        thread::sleep(pause);
+                                    }
+                                }
+                            }
+                        }
+                        if !finished.swap(true, Ordering::AcqRel) {
+                            let _ = tx.send(TlsWinner {
+                                stream,
+                                first_bytes: buf[..n].to_vec(),
+                                tcp,
+                                tls,
+                                handshake,
+                                path,
+                                reference,
+                                cached: plan.cached,
+                                count: next.load(Ordering::Relaxed).min(plan.paths.len()),
+                            });
+                        }
+                        break;
+                    }
+                    svc.pending.fetch_sub(1, Ordering::Relaxed);
+                })
+                .is_err()
+            {
+                self.pending.fetch_sub(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        drop(tx);
+        let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        finished.store(true, Ordering::Release);
+        result.map_err(|_| TlsRaceFailure {
+            any_tcp: any_tcp.load(Ordering::Relaxed),
+            saw_rst_or_alert: saw_rst_or_alert.load(Ordering::Relaxed),
+            alert_bytes: alert_bytes.lock().unwrap().take(),
+        })
+    }
+
+    pub(super) fn race(
+        self: &Arc<Self>,
+        addresses: Vec<SocketAddr>,
+        force_physical: bool,
+    ) -> io::Result<Winner> {
+        let plan = {
+            let mut planner = self.planner.lock().unwrap();
+            let exits = planner.exits();
+            planner.plan(
+                addresses,
+                &exits,
+                self.pending.load(Ordering::Relaxed),
+                force_physical,
+            )
         };
         let first = *plan.paths.first().ok_or(io::ErrorKind::NotConnected)?;
         let reference = Arc::new(Baseline::new(first.addr.ip(), first.route));
@@ -338,7 +614,7 @@ mod tests {
     #[test]
     fn adaptive_width_and_distinct_routes() {
         let mut p = Planner::default();
-        let plan = p.plan(addresses(), &exits(), 0);
+        let plan = p.plan(addresses(), &exits(), 0, false);
         assert_eq!((plan.paths.len(), plan.width), (8, 4));
         for path in &plan.paths {
             p.sample(*path, Some(70));
@@ -347,47 +623,166 @@ mod tests {
         let b = plan.paths[1];
         p.response(a, Some(Duration::from_millis(300)));
         p.response(b, Some(Duration::from_millis(80)));
-        let warm = p.plan(addresses(), &exits(), 0);
+        let warm = p.plan(addresses(), &exits(), 0, false);
         assert!(warm.cached);
         assert_eq!(warm.width, 2);
-        assert_eq!(warm.delays[&a], 27);
+        assert_eq!(warm.delays[&a], 110);
         assert_eq!(warm.delays[&b], 0);
         p.sample(b, None);
-        let retry = p.plan(addresses(), &exits(), 0);
+        let retry = p.plan(addresses(), &exits(), 0, false);
         assert_eq!(retry.width, 6);
-        assert_eq!(retry.delays[&b], 35);
-        assert_eq!(p.plan(addresses(), &exits(), 64).width, 2);
+        assert_eq!(retry.delays[&b], 250);
+        assert_eq!(p.plan(addresses(), &exits(), 64, false).width, 2);
         for _ in 0..30 {
             p.sample(b, Some(70));
         }
-        assert_eq!(p.plan(addresses(), &exits(), 0).delays[&b], 0);
+        assert_eq!(p.plan(addresses(), &exits(), 0, false).delays[&b], 0);
         p.sample(b, Some(400));
         assert!(p.stats[&b].jitter > 50);
         for s in p.stats.values_mut() {
-            s.seen -= Duration::from_secs(91);
+            s.seen -= Duration::from_secs(121);
         }
-        let cold = p.plan(addresses(), &exits(), 0);
+        let cold = p.plan(addresses(), &exits(), 0, false);
         assert!(!cold.cached && cold.delays.is_empty());
+
+        // GitHub (force_physical = true) stays polite (<=3 cold/degraded, 2 warm) to avoid burst-throttling.
+        let mut gp = Planner::default();
+        let gh_addrs: Vec<SocketAddr> = (1..=4)
+            .map(|i| SocketAddr::from(([20, 27, 163, i], 443)))
+            .collect();
+        let gh_cold = gp.plan(gh_addrs.clone(), &exits(), 0, true);
+        assert_eq!(gh_cold.width, 3);
+        for path in &gh_cold.paths {
+            gp.sample(*path, Some(60));
+        }
+        gp.response(gh_cold.paths[0], Some(Duration::from_millis(80)));
+        assert_eq!(gp.plan(gh_addrs.clone(), &exits(), 0, true).width, 2);
+        gp.sample(gh_cold.paths[1], None);
+        assert_eq!(gp.plan(gh_addrs, &exits(), 0, true).width, 3);
     }
     #[test]
     fn retain_both_exits_and_best_alternate_ip() {
         let mut p = Planner::default();
-        let plan = p.plan(addresses(), &exits(), 0);
+        let plan = p.plan(addresses(), &exits(), 0, false);
+        // Cold wave 0 interleaves unique IPs across both exits: (ip0, wifi), (ip1, eth), (ip2, wifi)...
+        assert_eq!(plan.paths[0].route, exits()[0]);
+        assert_eq!(plan.paths[1].route, exits()[1]);
+        assert_ne!(plan.paths[0].addr, plan.paths[1].addr);
+
         for path in &plan.paths {
             p.sample(*path, Some(if path.route == exits()[0] { 30 } else { 60 }));
         }
         p.response(plan.paths[2], Some(Duration::from_millis(70)));
-        let warm = p.plan(addresses(), &exits(), 0);
+        let warm = p.plan(addresses(), &exits(), 0, false);
         assert_eq!(warm.width, 3);
         assert_eq!(warm.paths[1].route, exits()[1]);
         assert_eq!(warm.paths[2], plan.paths[2]);
-        assert_eq!(p.plan(addresses(), &[], 0).paths[0].route, Route::System);
+
+        // Under high load (width=2 -> bumped to 3), both exits plus best alternate remain in wave.
+        let loaded = p.plan(addresses(), &exits(), 64, false);
+        assert_eq!(loaded.width, 2);
+        assert_eq!(loaded.paths[1].route, exits()[1]);
+
         assert_eq!(
-            p.plan(vec!["[2606:4700::1]:443".parse().unwrap()], &exits(), 0)
-                .paths
-                .len(),
+            p.plan(addresses(), &[], 0, false).paths[0].route,
+            Route::System
+        );
+        assert_eq!(
+            p.plan(
+                vec!["[2606:4700::1]:443".parse().unwrap()],
+                &exits(),
+                0,
+                false
+            )
+            .paths
+            .len(),
             1
         );
+        let github_addrs = vec!["20.247.166.64:443".parse().unwrap()];
+        assert_eq!(
+            p.plan(github_addrs.clone(), &exits(), 0, false).paths.len(),
+            1
+        );
+        assert_eq!(
+            p.plan(github_addrs.clone(), &exits(), 0, false).paths[0].route,
+            Route::System
+        );
+        let forced = p.plan(github_addrs, &exits(), 0, true);
+        assert_eq!(forced.paths.len(), 2);
+        assert_eq!(forced.paths[0].route, exits()[0]);
+        assert_eq!(forced.paths[1].route, exits()[1]);
+    }
+    #[test]
+    fn race_tls_skips_stalled_peer_and_picks_healthy_server_hello() {
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        let healthy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy_addr = healthy.local_addr().unwrap();
+
+        let client_hello = b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00";
+        let server_hello = b"\x16\x03\x03\x00\x04\x02\x00\x00\x00";
+
+        let stalled_worker = thread::spawn(move || {
+            let (mut conn, _) = stalled.accept().unwrap();
+            let mut buf = [0u8; 32];
+            let _ = conn.read(&mut buf);
+            // Blackhole/drop right after receiving ClientHello
+            let _ = conn.shutdown(Shutdown::Both);
+        });
+        let healthy_worker = thread::spawn(move || {
+            let (mut conn, _) = healthy.accept().unwrap();
+            let mut buf = [0u8; 32];
+            let n = conn.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], client_hello);
+            conn.write_all(server_hello).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let svc = Arc::new(Service::default());
+        let winner = svc
+            .race_tls(vec![stalled_addr, healthy_addr], false, client_hello, true)
+            .unwrap();
+        assert_eq!(winner.path.addr, healthy_addr);
+        assert_eq!(winner.first_bytes, server_hello);
+        stalled_worker.join().unwrap();
+        healthy_worker.join().unwrap();
+        let wait_until = Instant::now() + Duration::from_millis(500);
+        while winner.reference.elapsed.get().is_none() && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(winner.reference.elapsed.get(), Some(&None));
+    }
+
+    #[test]
+    fn transfer_feedback_demotes_stalled_and_sluggish_paths() {
+        let mut p = Planner::default();
+        let addrs = addresses();
+        let ex = exits();
+        let init = p.plan(addrs.clone(), &ex, 0, false);
+        for path in &init.paths {
+            p.sample(*path, Some(50));
+            p.response(*path, Some(Duration::from_millis(80)));
+        }
+        let stalled_path = init.paths[1];
+        let sluggish_path = init.paths[2];
+
+        p.transfer_feedback(stalled_path, true, None);
+        assert!(p.stats[&stalled_path].failures >= 600);
+
+        p.transfer_feedback(sluggish_path, false, Some(1800));
+        assert!(p.stats[&sluggish_path].response.unwrap() > 800);
+
+        let next = p.plan(addrs, &ex, 0, false);
+        assert_eq!(next.delays[&stalled_path], 250);
+        assert!(next.delays[&sluggish_path] > 0);
+        // Stalled path is pushed past healthy candidates in sorted tail.
+        let pos_stalled = next.paths.iter().position(|&x| x == stalled_path).unwrap();
+        let pos_healthy = next
+            .paths
+            .iter()
+            .position(|&x| x != next.paths[0] && x != stalled_path && x != sluggish_path)
+            .unwrap();
+        assert!(pos_stalled > pos_healthy);
     }
     #[cfg(windows)]
     #[test]

@@ -4,6 +4,7 @@ mod analytics;
 mod cf;
 mod connectivity_diagnostics;
 mod diagnostics;
+mod github_dl;
 mod recovery;
 mod restart;
 mod route_elevation;
@@ -1221,10 +1222,11 @@ fn configure_diagnostics(diagnostics: &ConnectionDiagnostics, networks: &[Guarde
 }
 
 fn restore_cf() {
+    github_dl::cancel();
     if let Err(error) = cf::restore() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
         let message: Vec<_> =
-            format!("Cloudflare 优选未能恢复代理设置，请检查 Windows 的代理脚本。\n{error}")
+            format!("网络优选未能恢复代理设置，请检查 Windows 的代理脚本。\n{error}")
                 .encode_utf16()
                 .chain([0])
                 .collect();
@@ -1250,6 +1252,9 @@ fn main() {
         return;
     }
     restore_cf();
+    // Default-enable network optimization on startup; silently skip if another
+    // PAC script already owns Windows proxy settings.
+    let _ = cf::toggle();
     let config = load_config();
     let mut initial = ui_settings(&config);
     // The installer can set Run before the first configuration exists. Reflect

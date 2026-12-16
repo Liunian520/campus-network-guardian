@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Build and capture an isolated native UI with fake data, without running the worker.
 .DESCRIPTION
@@ -67,17 +67,34 @@ $previewText = @'
 #![windows_subsystem = "windows"]
 #![allow(dead_code, unused_imports)]
 mod cf {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CF_ON: AtomicBool = AtomicBool::new(true);
+    static GH_ON: AtomicBool = AtomicBool::new(true);
     pub fn enabled()->bool { std::env::var_os("CAMPUS_UI_PREVIEW_CF").is_some() }
     pub fn poll()->Result<(),String> { Ok(()) }
     pub fn count()->usize { 0 }
+    pub fn scope()->(bool,bool) { (CF_ON.load(Ordering::Relaxed), GH_ON.load(Ordering::Relaxed)) }
+    pub fn set_scope(cf:bool, gh:bool)->Result<(),String> { CF_ON.store(cf, Ordering::Relaxed); GH_ON.store(gh, Ordering::Relaxed); Ok(()) }
     pub fn report()->[String;6] {
-        if enabled(){return ["优选已生效".into(),"96.8%".into(),"成功 121/125 次   ·   更换 IP 42 次   ·   回退 3 次   ·   失败 1 次".into(),
-            "本次建连节省 38 ms".into(),"首选线路 86 ms   →   选中线路 48 ms".into(),
-            "104.16.124.96   →   104.16.123.96\r\nWi-Fi → 以太网   ·   4 个组合   ·   参考近期优选\r\n首段响应 146 ms   ·   3 秒前".into()]}
-        ["已关闭".into(),"—".into(),"开启后自动比较 Cloudflare 新连接的可用地址。".into(),
-        "如何看优选效果".into(),"优选成功率表示已完成的优选中，收到响应的比例。".into(),
-        "最近一次结果会显示选中的 IP 和建连耗时变化。\r\n建连更快不代表下载速度同比提升。".into()] }
+        if enabled(){return ["优选已生效".into(),"+38.6%".into(),"优选 121 次（CF 89 · GH 32） · 换 IP 42 · 回退 3 · 失败 1".into(),
+            "本次建连提速 44.2%（节省 38 ms）".into(),"首选线路 86 ms   →   选中线路 48 ms".into(),
+            "GitHub  ·  20.205.243.166   →   20.247.166.64\r\nWi-Fi → 以太网   ·   4 个组合   ·   参考近期优选\r\n首段响应 146 ms   ·   3 秒前".into()]}
+        ["已关闭".into(),"—".into(),"开启后自动比较 Cloudflare 与 GitHub 新连接的可用地址。".into(),
+        "如何看优选效果".into(),"优化率表示同轮多线路竞速中，选中线路相比首选线路的平均建连提速比例。".into(),
+        "最近一次结果会显示选中的出口、IP 和建连耗时变化。\r\n建连更快不代表下载速度同比提升。".into()] }
     pub fn toggle()->Result<(),String> { Ok(()) }
+}
+mod github_dl {
+    use std::path::PathBuf;
+    pub struct Snapshot { pub active: bool, pub status: String, pub detail: String, pub saved_path: Option<PathBuf> }
+    pub fn snapshot()->Snapshot {
+        Snapshot { active: false, status: "就绪 · 文件将保存到「下载」目录。".into(), detail: "粘贴链接后可直接多线程下载，或一键复制镜像链接 / git clone 命令。".into(), saved_path: None }
+    }
+    pub fn start(_:&str)->Result<(),String> { Ok(()) }
+    pub fn cancel() {}
+    pub fn set_notice(_:&str, _:&str) {}
+    pub fn accelerated_command(u:&str)->Result<(String,String),String> { Ok((u.into(), "已复制".into())) }
+    pub fn downloads_dir()->Result<PathBuf,String> { Ok(PathBuf::from(".")) }
 }
 #[path = "__UI_SOURCE__"] mod windows_ui;
 #[path = "__RECOVERY_SOURCE__"] mod recovery;
@@ -422,7 +439,7 @@ public static class GuardianPreviewNative {
 '@
 }
 
-$pageNavigation = [ordered]@{overview = 301; diagnostics = 307; cf = 308; settings = 302}
+$pageNavigation = [ordered]@{overview = 301; cf = 308; settings = 302; diagnostics = 307}
 
 function Test-PreviewNavigation([IntPtr]$Window) {
     $report = [Collections.Generic.List[string]]::new()
@@ -436,7 +453,7 @@ function Test-PreviewNavigation([IntPtr]$Window) {
         $content = switch ($navigationPage) {
             'overview' { 110,201,203 }
             'diagnostics' { 207,142,143 }
-            'cf' { 208 }
+            'cf' { 208,162,163,166,209,210,211 }
             'settings' { 101,135,102,103,104,105,106,107,138 }
         }
         $shown = @(303,304,305,306,148,151 | Where-Object {
@@ -460,8 +477,8 @@ function Test-PreviewNavigation([IntPtr]$Window) {
             throw "Tab did not reach all controls on $navigationPage; missing: $($missing -join ', '). Observed: $($ids -join ', ')."
         }
         $overviewPosition = $ids.IndexOf(301)
-        if (($ids[($overviewPosition + 1)] -ne 307) -or ($ids[($overviewPosition + 2)] -ne 308) -or ($ids[($overviewPosition + 3)] -ne 302)) {
-            throw "Sidebar Tab order should be Overview, Connection Diagnostics, CDN, Settings. Observed: $($ids -join ', ')."
+        if (($ids[($overviewPosition + 1)] -ne 308) -or ($ids[($overviewPosition + 2)] -ne 302) -or ($ids[($overviewPosition + 3)] -ne 307)) {
+            throw "Sidebar Tab order should be Overview, Network Optimization, Settings, Connection Diagnostics. Observed: $($ids -join ', ')."
         }
         $report.Add("$navigationPage Tab focus IDs: $($ids -join ', ')")
     }

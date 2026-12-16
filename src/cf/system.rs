@@ -11,21 +11,51 @@ use windows_sys::Win32::{
 };
 
 static REPLACED: AtomicBool = AtomicBool::new(false);
+static SCOPE_CF: AtomicBool = AtomicBool::new(true);
+static SCOPE_GITHUB: AtomicBool = AtomicBool::new(true);
 static CURRENT: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 type Result<T> = std::result::Result<T, String>;
 
 pub fn enabled() -> bool {
     CURRENT.lock().unwrap().is_some()
 }
+pub fn scope() -> (bool, bool) {
+    (
+        SCOPE_CF.load(Ordering::Relaxed),
+        SCOPE_GITHUB.load(Ordering::Relaxed),
+    )
+}
+pub fn set_scope(cf_on: bool, github_on: bool) -> Result<()> {
+    SCOPE_CF.store(cf_on, Ordering::Relaxed);
+    SCOPE_GITHUB.store(github_on, Ordering::Relaxed);
+    let current = {
+        let guard = CURRENT.lock().unwrap();
+        guard.as_ref().map(|s| (s.cf_on, s.github_on))
+    };
+    let Some((prev_cf, prev_gh)) = current else {
+        return Ok(());
+    };
+    if prev_cf == cf_on && prev_gh == github_on {
+        return Ok(());
+    }
+    if !cf_on && !github_on {
+        restore()
+    } else {
+        restore()?;
+        start(cf_on, github_on)
+    }
+}
 pub fn report() -> [String; 6] {
+    let (cf_on, gh_on) = scope();
     let guard = CURRENT.lock().unwrap();
     if let Some(s) = guard.as_ref() {
-        s.results
-            .lock()
-            .unwrap()
-            .display(s.unresolved.load(Ordering::Relaxed))
+        s.results.lock().unwrap().display(
+            s.unresolved.load(Ordering::Relaxed),
+            s.cf_on,
+            s.github_on,
+        )
     } else {
-        report::off(REPLACED.load(Ordering::Relaxed))
+        report::off(REPLACED.load(Ordering::Relaxed), cf_on, gh_on)
     }
 }
 pub fn count() -> usize {
@@ -192,7 +222,10 @@ pub fn poll() -> Result<()> {
     restore()?;
     if changed && (owned || available(flags)) {
         current?;
-        toggle()?;
+        let (cf_on, gh_on) = scope();
+        if cf_on || gh_on {
+            start(cf_on, gh_on)?;
+        }
     } else {
         REPLACED.store(true, Ordering::Relaxed);
     }
@@ -294,6 +327,14 @@ pub fn toggle() -> Result<()> {
     if enabled() {
         return restore();
     }
+    let (cf_on, gh_on) = scope();
+    start(cf_on, gh_on)
+}
+
+fn start(cf_on: bool, github_on: bool) -> Result<()> {
+    if !cf_on && !github_on {
+        return Err("请至少勾选一项优选范围（Cloudflare 或 GitHub）。".into());
+    }
     restore()?;
     let (old, previous) = settings(None)?;
     if !available(old) {
@@ -327,6 +368,8 @@ pub fn toggle() -> Result<()> {
     let service = Arc::new(Service {
         url: url.clone(),
         upstream,
+        cf_on,
+        github_on,
         ..Service::default()
     });
     service.listen(listener, route).map_err(|e| e.to_string())?;
@@ -399,6 +442,17 @@ mod tests {
     #[test]
     fn read_windows_options_without_writing() {
         settings(None).unwrap();
+    }
+
+    #[test]
+    fn scope_updates_cleanly_while_disabled() {
+        assert!(!enabled());
+        set_scope(false, true).unwrap();
+        assert_eq!(scope(), (false, true));
+        assert!(report()[2].contains("GitHub"));
+        set_scope(true, true).unwrap();
+        assert_eq!(scope(), (true, true));
+        assert!(report()[2].contains("Cloudflare 与 GitHub"));
     }
 
     #[test]

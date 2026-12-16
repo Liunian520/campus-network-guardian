@@ -824,8 +824,10 @@ mod win {
     const NIF_SHOWTIP: u32 = 0x80;
     const NOTIFYICON_VERSION_4: u32 = 4;
     const WM_DESTROY: u32 = 2;
+    const WM_PAINT: u32 = 0xf;
     const WM_CLOSE: u32 = 0x10;
     const WM_SETTINGCHANGE: u32 = 0x1a;
+    const WM_PRINTCLIENT: u32 = 0x318;
     const WM_COMMAND: u32 = 0x111;
     const WM_TIMER: u32 = 0x113;
     const WM_POWERBROADCAST: u32 = 0x218;
@@ -907,15 +909,22 @@ mod win {
     const C_CF_NOTE: usize = 159;
     const C_CF_RATE_LABEL: usize = 160;
     const C_CF_RATE: usize = 161;
+    const C_CF_SCOPE_CF: usize = 162;
+    const C_CF_SCOPE_GH: usize = 163;
+    const C_GH_DL_TITLE: usize = 164;
+    const C_GH_DL_HINT: usize = 165;
+    const C_GH_DL_URL: usize = 166;
+    const C_GH_DL_STATUS: usize = 167;
+    const C_GH_DL_DETAIL: usize = 168;
     const PAGE_CF: u8 = 4;
     const PAGE_OVERVIEW: u8 = 1;
     const PAGE_SETTINGS: u8 = 2;
     const PAGE_DIAGNOSTICS: u8 = 3;
     const PAGE_NAVIGATION: [(u8, usize, &str); 4] = [
         (PAGE_OVERVIEW, C_NAV_OVERVIEW, "连接概览"),
-        (PAGE_DIAGNOSTICS, C_NAV_DIAGNOSTICS, "连接诊断"),
-        (PAGE_CF, C_NAV_CF, "CDN 优选"),
+        (PAGE_CF, C_NAV_CF, "网络优选"),
         (PAGE_SETTINGS, C_NAV_SETTINGS, "认证设置"),
+        (PAGE_DIAGNOSTICS, C_NAV_DIAGNOSTICS, "连接诊断"),
     ];
     const M_CHECK: usize = 201;
     const M_SETTINGS: usize = 202;
@@ -923,6 +932,9 @@ mod win {
     const M_QUIT: usize = 204;
     const M_TRAY_PANEL: usize = 205;
     const M_CF: usize = 208;
+    const M_GH_DL_START: usize = 209;
+    const M_GH_DL_COPY: usize = 210;
+    const M_GH_DL_OPEN: usize = 211;
     const M_ANALYTICS: usize = 206;
     const M_CHECK_EXTERNAL: usize = 207;
     const BM_GETCHECK: u32 = 0xf0;
@@ -934,6 +946,8 @@ mod win {
     const OBJID_CLIENT: i32 = -4;
     const SCROLL_REVEAL_TIMER: usize = 2;
     const SCROLL_REVEAL_MS: u32 = 850;
+    const SMOOTH_SCROLL_TIMER: usize = 3;
+    const SMOOTH_SCROLL_MS: u32 = 16;
     const CONTENT_HEIGHT: i32 = 600;
     const COMPACT_OVERVIEW_HEIGHT: i32 = 360;
     const COMPACT_OVERVIEW_SHIFT: i32 = 32;
@@ -1162,6 +1176,18 @@ mod win {
         fn GetCursorPos(p: *mut Point) -> i32;
         fn GetDlgCtrlID(h: Handle) -> i32;
         fn MoveWindow(h: Handle, x: i32, y: i32, w: i32, height: i32, repaint: i32) -> i32;
+        fn BeginDeferWindowPos(num_windows: i32) -> Handle;
+        fn DeferWindowPos(
+            win_pos_info: Handle,
+            h: Handle,
+            insert_after: Handle,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> Handle;
+        fn EndDeferWindowPos(win_pos_info: Handle) -> i32;
         fn InvalidateRect(h: Handle, rect: *const Rect, erase: i32) -> i32;
         fn TrackMouseEvent(event: *mut TrackMouse) -> i32;
         fn BeginPaint(h: Handle, paint: *mut Paint) -> Handle;
@@ -1272,6 +1298,21 @@ mod win {
         ) -> i32;
         fn MoveToEx(dc: Handle, x: i32, y: i32, previous: *mut Point) -> i32;
         fn LineTo(dc: Handle, x: i32, y: i32) -> i32;
+        fn CreateCompatibleDC(dc: Handle) -> Handle;
+        fn DeleteDC(dc: Handle) -> i32;
+        fn CreateCompatibleBitmap(dc: Handle, cx: i32, cy: i32) -> Handle;
+        fn BitBlt(
+            dest: Handle,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            src: Handle,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+        fn SetWindowOrgEx(dc: Handle, x: i32, y: i32, previous: *mut Point) -> i32;
     }
     #[link(name = "uxtheme")]
     extern "system" {
@@ -1685,6 +1726,9 @@ mod win {
     static mut APP_ICON: Handle = 0;
     static mut HIGH_CONTRAST: bool = false;
     static mut SCROLL_OFFSET: i32 = 0;
+    static mut SCROLL_TARGET: i32 = 0;
+    static mut SCROLL_ANIMATING: bool = false;
+    static mut WHEEL_ACCUM: i32 = 0;
     static mut SCROLL_HOVERED: bool = false;
     static mut SCROLL_ALWAYS_VISIBLE: bool = false;
     static mut SCROLL_REVEALED_UNTIL: Option<Instant> = None;
@@ -1916,7 +1960,12 @@ mod win {
                 HERO_FONT
             } else if matches!(
                 id,
-                C_SECTION | C_CF_SCOPE | C_FORM_NETWORK | C_FORM_ACCOUNT | C_FORM_AUTOMATION
+                C_SECTION
+                    | C_CF_SCOPE
+                    | C_GH_DL_TITLE
+                    | C_FORM_NETWORK
+                    | C_FORM_ACCOUNT
+                    | C_FORM_AUTOMATION
             ) {
                 SECTION_FONT
             } else if matches!(
@@ -1925,6 +1974,8 @@ mod win {
                     | C_CF_LABEL
                     | C_CF_SUBTITLE
                     | C_CF_NOTE
+                    | C_GH_DL_HINT
+                    | C_GH_DL_DETAIL
                     | C_SUBTITLE
                     | C_HINT_NETWORK
                     | C_HINT_PASSWORD
@@ -1982,6 +2033,9 @@ mod win {
         _: usize,
         _: usize,
     ) -> isize {
+        if m == WM_ERASEBKGND && !HIGH_CONTRAST {
+            return 1;
+        }
         if w == VK_RETURN && C_RECOVERY_ACTION.contains(&(GetDlgCtrlID(h) as usize)) {
             match m {
                 WM_GETDLGCODE => return DefSubclassProc(h, m, w, l) | DLGC_WANTMESSAGE,
@@ -2000,10 +2054,10 @@ mod win {
         if m == 0x200 {
             if HOVERED_BUTTON != h {
                 if HOVERED_BUTTON != 0 {
-                    InvalidateRect(HOVERED_BUTTON, null(), 1);
+                    InvalidateRect(HOVERED_BUTTON, null(), 0);
                 }
                 HOVERED_BUTTON = h;
-                InvalidateRect(h, null(), 1);
+                InvalidateRect(h, null(), 0);
             }
             let mut track = TrackMouse {
                 size: size_of::<TrackMouse>() as u32,
@@ -2016,7 +2070,7 @@ mod win {
             if HOVERED_BUTTON == h {
                 HOVERED_BUTTON = 0;
             }
-            InvalidateRect(h, null(), 1);
+            InvalidateRect(h, null(), 0);
         }
         DefSubclassProc(h, m, w, l)
     }
@@ -2505,7 +2559,7 @@ mod win {
             PAGE_SETTINGS => {
                 ANALYTICS_TOP + analytics_card_height() + 24 + settings_analytics_shift()
             }
-            PAGE_CF => 536,
+            PAGE_CF => 784,
             PAGE_DIAGNOSTICS => DIAGNOSTICS_TOP + DIAGNOSTICS_HEIGHT + 24,
             _ if viewport_height(h) < COMPACT_OVERVIEW_HEIGHT => {
                 OVERVIEW_HEIGHT - COMPACT_OVERVIEW_SHIFT
@@ -2525,6 +2579,89 @@ mod win {
             .iter()
             .find(|&&(target, _, _)| target == page)
             .map_or(C_NAV_OVERVIEW, |&(_, id, _)| id)
+    }
+    unsafe fn compute_control_pos(
+        item: &ControlLayout,
+        id: usize,
+        compact_sidebar: bool,
+        compact_overview: bool,
+        split_footer: bool,
+        tall_footer: bool,
+        footer_top: i32,
+    ) -> (i32, i32, i32, i32) {
+        let offset = if item.page == 0 { 0 } else { SCROLL_OFFSET };
+        let (x, y, width, height) = match id {
+            C_NAV_OVERVIEW if compact_sidebar => (item.x, 88, item.w, 32),
+            C_NAV_CF if compact_sidebar => (item.x, 124, item.w, 32),
+            C_NAV_SETTINGS if compact_sidebar => (item.x, 160, item.w, 32),
+            C_NAV_DIAGNOSTICS if compact_sidebar => (item.x, 196, item.w, 32),
+            C_AUTHOR if split_footer => (12, footer_top, 68, 24),
+            C_UPDATE if split_footer => (84, footer_top, 72, 24),
+            C_ABOUT if split_footer => (12, footer_top + 26, 144, 24),
+            C_AUTHOR if tall_footer => (12, footer_top, 144, 52),
+            C_UPDATE if tall_footer => (12, footer_top + 60, 144, 52),
+            C_ABOUT if tall_footer => (12, footer_top + 120, 144, 24),
+            C_AUTHOR => (12, footer_top, 144, 32),
+            C_UPDATE => (12, footer_top + 36, 144, 32),
+            C_ABOUT => (12, footer_top + 72, 144, 24),
+            _ => (item.x, item.y, item.w, item.h),
+        };
+        let mut shift = if item.page == PAGE_SETTINGS
+            && !matches!(id, C_SETTINGS_TITLE | C_FORM_SUBTITLE | C_FORM_FEEDBACK)
+        {
+            form_feedback_shift(if id == C_ADAPTER_DETAIL { 88 } else { item.y })
+                + if item.y >= 200 && id != C_ADAPTER_DETAIL {
+                    FORM_NETWORK_EXTRA
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+        if item.page == PAGE_SETTINGS && item.y >= 368 && id != C_FORM_FEEDBACK {
+            shift += FORM_WRAP.account;
+            shift += match id {
+                C_HTTP_HINT => FORM_WRAP.consent,
+                C_START => FORM_WRAP.consent + FORM_WRAP.http_hint,
+                C_START_HINT => FORM_WRAP.consent + FORM_WRAP.http_hint + FORM_WRAP.startup,
+                C_SAVE | C_DELETE | C_ANALYTICS | C_ANALYTICS_DISCLOSURE => FORM_WRAP.automation,
+                _ => 0,
+            };
+        }
+        if id == C_FORM_FEEDBACK {
+            shift += preceding_form_expansion(item.y);
+        }
+        if compact_overview && item.page == PAGE_OVERVIEW && id != C_TITLE {
+            shift -= COMPACT_OVERVIEW_SHIFT;
+        }
+        let left = scale_for_dpi(PANEL_WIDTH.x(x), UI_DPI);
+        let right = scale_for_dpi(PANEL_WIDTH.x(x + width), UI_DPI);
+        (
+            left,
+            scale_for_dpi(y + shift, UI_DPI) - offset,
+            (right - left).max(1),
+            scale_for_dpi(height, UI_DPI),
+        )
+    }
+    unsafe fn apply_deferred_moves(moves: &[(Handle, i32, i32, i32, i32)], flags: u32) {
+        if moves.is_empty() {
+            return;
+        }
+        let mut hdwp = BeginDeferWindowPos(moves.len() as i32);
+        if hdwp != 0 {
+            for &(hwnd, x, y, w, height) in moves {
+                hdwp = DeferWindowPos(hdwp, hwnd, 0, x, y, w, height, flags);
+                if hdwp == 0 {
+                    break;
+                }
+            }
+        }
+        if hdwp != 0 && EndDeferWindowPos(hdwp) != 0 {
+            return;
+        }
+        for &(hwnd, x, y, w, height) in moves {
+            MoveWindow(hwnd, x, y, w, height, 1);
+        }
     }
     unsafe fn layout_controls(h: Handle) {
         let viewport_height = viewport_height(h);
@@ -2551,6 +2688,7 @@ mod win {
         {
             SetFocus(GetDlgItem(h, active_navigation_id(ACTIVE_PAGE) as i32));
         }
+        let mut moves = Vec::new();
         LAYOUT.with(|layout| {
             for item in layout.borrow().iter() {
                 let id = GetDlgCtrlID(item.hwnd) as usize;
@@ -2574,70 +2712,74 @@ mod win {
                         || ![C_RECOVERY_REASON, C_RECOVERY_COUNTDOWN, C_RECOVERY_ACTION]
                             .iter()
                             .any(|group| group.contains(&id)));
-                ShowWindow(item.hwnd, if visible { 5 } else { 0 });
-                let offset = if item.page == 0 { 0 } else { SCROLL_OFFSET };
-                let (x, y, width, height) = match id {
-                    C_NAV_OVERVIEW if compact_sidebar => (item.x, 88, item.w, 32),
-                    C_NAV_DIAGNOSTICS if compact_sidebar => (item.x, 124, item.w, 32),
-                    C_NAV_CF if compact_sidebar => (item.x, 160, item.w, 32),
-                    C_NAV_SETTINGS if compact_sidebar => (item.x, 196, item.w, 32),
-                    C_AUTHOR if split_footer => (12, footer_top, 68, 24),
-                    C_UPDATE if split_footer => (84, footer_top, 72, 24),
-                    C_ABOUT if split_footer => (12, footer_top + 26, 144, 24),
-                    C_AUTHOR if tall_footer => (12, footer_top, 144, 52),
-                    C_UPDATE if tall_footer => (12, footer_top + 60, 144, 52),
-                    C_ABOUT if tall_footer => (12, footer_top + 120, 144, 24),
-                    C_AUTHOR => (12, footer_top, 144, 32),
-                    C_UPDATE => (12, footer_top + 36, 144, 32),
-                    C_ABOUT => (12, footer_top + 72, 144, 24),
-                    _ => (item.x, item.y, item.w, item.h),
-                };
-                let mut shift = if item.page == PAGE_SETTINGS
-                    && !matches!(id, C_SETTINGS_TITLE | C_FORM_SUBTITLE | C_FORM_FEEDBACK)
-                {
-                    form_feedback_shift(if id == C_ADAPTER_DETAIL { 88 } else { item.y })
-                        + if item.y >= 200 && id != C_ADAPTER_DETAIL {
-                            FORM_NETWORK_EXTRA
-                        } else {
-                            0
-                        }
-                } else {
-                    0
-                };
-                if item.page == PAGE_SETTINGS && item.y >= 368 && id != C_FORM_FEEDBACK {
-                    shift += FORM_WRAP.account;
-                    shift += match id {
-                        C_HTTP_HINT => FORM_WRAP.consent,
-                        C_START => FORM_WRAP.consent + FORM_WRAP.http_hint,
-                        C_START_HINT => FORM_WRAP.consent + FORM_WRAP.http_hint + FORM_WRAP.startup,
-                        C_SAVE | C_DELETE | C_ANALYTICS | C_ANALYTICS_DISCLOSURE => {
-                            FORM_WRAP.automation
-                        }
-                        _ => 0,
-                    };
+                if (IsWindowVisible(item.hwnd) != 0) != visible {
+                    ShowWindow(item.hwnd, if visible { 5 } else { 0 });
                 }
-                if id == C_FORM_FEEDBACK {
-                    shift += preceding_form_expansion(item.y);
+                if !visible {
+                    continue;
                 }
-                if compact_overview && item.page == PAGE_OVERVIEW && id != C_TITLE {
-                    shift -= COMPACT_OVERVIEW_SHIFT;
-                }
-                let left = scale_for_dpi(PANEL_WIDTH.x(x), UI_DPI);
-                let right = scale_for_dpi(PANEL_WIDTH.x(x + width), UI_DPI);
-                MoveWindow(
-                    item.hwnd,
-                    left,
-                    scale_for_dpi(y + shift, UI_DPI) - offset,
-                    (right - left).max(1),
-                    scale_for_dpi(height, UI_DPI),
-                    1,
+                let (left, top, width, height) = compute_control_pos(
+                    item,
+                    id,
+                    compact_sidebar,
+                    compact_overview,
+                    split_footer,
+                    tall_footer,
+                    footer_top,
                 );
+                moves.push((item.hwnd, left, top, width, height));
             }
         });
+        apply_deferred_moves(&moves, 0x0004 | 0x0010 | 0x0100);
         if HIGH_CONTRAST {
             refresh_update_card(h);
         }
-        InvalidateRect(h, null(), 1);
+        InvalidateRect(h, null(), 0);
+    }
+    unsafe fn reposition_scrolled_page(h: Handle) {
+        let viewport_height = viewport_height(h);
+        let compact_overview = viewport_height < COMPACT_OVERVIEW_HEIGHT;
+        let compact_sidebar = viewport_height < 356;
+        let navigation_bottom = if compact_sidebar { 228 } else { 288 };
+        let footer_space = viewport_height - navigation_bottom - 8;
+        let split_footer = footer_space < 108;
+        let tall_footer = viewport_height >= SIDEBAR_CARD_MIN_HEIGHT;
+        let footer_top = if split_footer {
+            viewport_height - 52
+        } else if tall_footer {
+            viewport_height - 152
+        } else {
+            viewport_height - 108
+        };
+        let mut moves = Vec::new();
+        LAYOUT.with(|layout| {
+            for item in layout.borrow().iter() {
+                if item.page != ACTIVE_PAGE || IsWindowVisible(item.hwnd) == 0 {
+                    continue;
+                }
+                let id = GetDlgCtrlID(item.hwnd) as usize;
+                let (left, top, width, height) = compute_control_pos(
+                    item,
+                    id,
+                    compact_sidebar,
+                    compact_overview,
+                    split_footer,
+                    tall_footer,
+                    footer_top,
+                );
+                moves.push((item.hwnd, left, top, width, height));
+            }
+        });
+        apply_deferred_moves(&moves, 0x0001 | 0x0004 | 0x0010 | 0x0100);
+        let mut client: Rect = zeroed();
+        GetClientRect(h, &mut client);
+        let content_rect = Rect {
+            left: scale_for_dpi(PANEL_WIDTH.sidebar, UI_DPI),
+            top: 0,
+            right: client.right,
+            bottom: client.bottom,
+        };
+        InvalidateRect(h, &content_rect, 0);
     }
     unsafe fn show_page(h: Handle, page: u8) {
         let focus = GetFocus();
@@ -2682,6 +2824,7 @@ mod win {
             _ => update_overview(h),
         }
         scroll_to(h, 0);
+        stop_scroll_animation(h);
         layout_controls(h);
         configure_scroll(h);
         if transfer {
@@ -3053,6 +3196,15 @@ mod win {
         update_diagnostics_layout(h);
         ensure_focus_visible(h);
     }
+    fn is_preview_process() -> bool {
+        cfg!(debug_assertions)
+            && (std::env::var_os("CAMPUS_UI_PREVIEW_DPI").is_some()
+                || std::env::current_exe().ok().is_some_and(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("preview-"))
+                }))
+    }
     fn preview_saves_enabled() -> bool {
         cfg!(debug_assertions)
             && std::env::var_os("CAMPUS_PREVIEW_SAVE_FIXTURE").is_some()
@@ -3335,10 +3487,17 @@ mod win {
             AppendMenuW(m, 0, M_TRAY_PANEL, wide(&panel_label).as_ptr());
             AppendMenuW(m, 0, M_CHECK, wide("立即检查").as_ptr());
             AppendMenuW(m, 0, M_SETTINGS, wide("设置").as_ptr());
+            let (cf_on, gh_on) = crate::cf::scope();
+            let scope_tag = match (cf_on, gh_on) {
+                (true, true) => "CF + GitHub",
+                (true, false) => "Cloudflare",
+                (false, true) => "GitHub",
+                (false, false) => "未选范围",
+            };
             let cf_label = if crate::cf::enabled() {
-                format!("Cloudflare 动态优选 · 已成功 {} 次", crate::cf::count())
+                format!("网络优选（{scope_tag}）· 已成功 {} 次", crate::cf::count())
             } else {
-                "Cloudflare 动态优选 · 已关闭".into()
+                "网络优选 · 已关闭".into()
             };
             AppendMenuW(m, 0, M_CF, wide(&cf_label).as_ptr());
             let analytics_label = if (app.analytics.enabled)() {
@@ -3367,7 +3526,16 @@ mod win {
     }
     unsafe fn refresh_cf(h: Handle) {
         let enabled = crate::cf::enabled();
+        let (cf_on, gh_on) = crate::cf::scope();
+        for (id, checked) in [(C_CF_SCOPE_CF, cf_on), (C_CF_SCOPE_GH, gh_on)] {
+            let control = GetDlgItem(h, id as i32);
+            let want = usize::from(checked);
+            if SendMessageW(control, BM_GETCHECK, 0, 0) as usize != want {
+                SendMessageW(control, BM_SETCHECK, want, 0);
+            }
+        }
         let [state, rate, stats, title, choice, detail] = crate::cf::report();
+        let dl = crate::github_dl::snapshot();
         for (id, label) in [
             (C_CF_STATE, state.as_str()),
             (C_CF_RATE, rate.as_str()),
@@ -3383,11 +3551,25 @@ mod win {
                     "开启优选"
                 },
             ),
+            (
+                M_GH_DL_START,
+                if dl.active {
+                    "取消下载"
+                } else {
+                    "开始下载"
+                },
+            ),
+            (C_GH_DL_STATUS, dl.status.as_str()),
+            (C_GH_DL_DETAIL, dl.detail.as_str()),
         ] {
             if text(h, id) != label {
                 let control = GetDlgItem(h, id as i32);
                 SetWindowTextW(control, wide(label).as_ptr());
-                InvalidateRect(control, null(), 1);
+                InvalidateRect(
+                    control,
+                    null(),
+                    i32::from(!matches!(id, M_CF | M_GH_DL_START)),
+                );
             }
         }
     }
@@ -3652,7 +3834,38 @@ mod win {
         }
         // A larger viewport can clamp the scrollbar position; keep the child
         // controls and the painted cards aligned with that new position.
+        stop_scroll_animation(h);
         scroll_to(h, SCROLL_OFFSET);
+    }
+    unsafe fn max_scroll_offset(h: Handle) -> i32 {
+        let mut client: Rect = zeroed();
+        GetClientRect(h, &mut client);
+        (scale_for_dpi(content_height(h), UI_DPI) - client.bottom).max(0)
+    }
+    unsafe fn stop_scroll_animation(h: Handle) {
+        if SCROLL_ANIMATING {
+            SCROLL_ANIMATING = false;
+            KillTimer(h, SMOOTH_SCROLL_TIMER);
+        }
+        SCROLL_TARGET = SCROLL_OFFSET;
+        WHEEL_ACCUM = 0;
+    }
+    unsafe fn step_smooth_scroll(h: Handle) {
+        let diff = SCROLL_TARGET - SCROLL_OFFSET;
+        if diff.abs() <= 2 {
+            scroll_from_input(h, SCROLL_TARGET);
+            stop_scroll_animation(h);
+            return;
+        }
+        let mut step = (diff * 35) / 100;
+        if step == 0 {
+            step = diff.signum();
+        }
+        let before = SCROLL_OFFSET;
+        scroll_from_input(h, SCROLL_OFFSET + step);
+        if SCROLL_OFFSET == before {
+            stop_scroll_animation(h);
+        }
     }
     unsafe fn scroll_to(h: Handle, position: i32) {
         let bar = GetDlgItem(h, C_PAGE_SCROLL as i32);
@@ -3671,7 +3884,7 @@ mod win {
         let actual = SetScrollInfo(bar, SB_CTL, &info, i32::from(HIGH_CONTRAST));
         if SCROLL_OFFSET != actual {
             SCROLL_OFFSET = actual;
-            layout_controls(h);
+            reposition_scrolled_page(h);
         }
         InvalidateRect(bar, null(), 0);
     }
@@ -3903,11 +4116,23 @@ mod win {
             );
             rounded(
                 dc,
-                &dip_rect(192, 320, 544, 192, true),
+                &dip_rect(192, 316, 544, 188, true),
                 12,
                 theme::SURFACE,
                 theme::SURFACE_BORDER,
             );
+            rounded(
+                dc,
+                &dip_rect(192, 520, 544, 240, true),
+                12,
+                theme::SURFACE,
+                theme::SURFACE_BORDER,
+            );
+            let bounds = dip_rect(216, 598, 496, 40, true);
+            rounded(dc, &bounds, 8, theme::SURFACE, theme::CONTROL_BORDER);
+            if GetFocus() == GetDlgItem(h, C_GH_DL_URL as i32) {
+                focus_outline(dc, &bounds, 8, theme::FOCUS);
+            }
         } else if ACTIVE_PAGE == PAGE_DIAGNOSTICS {
             rounded(
                 dc,
@@ -4090,6 +4315,56 @@ mod win {
         }
     }
     unsafe fn draw_button(item: &DrawItem) {
+        let left = item.rect.left;
+        let top = item.rect.top;
+        let width = item.rect.right - left;
+        let height = item.rect.bottom - top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let mem_dc = CreateCompatibleDC(item.dc);
+        let bmp = if mem_dc != 0 {
+            CreateCompatibleBitmap(item.dc, width, height)
+        } else {
+            0
+        };
+        if mem_dc != 0 && bmp != 0 {
+            let old_bmp = SelectObject(mem_dc, bmp);
+            let mut old_org: Point = zeroed();
+            SetWindowOrgEx(mem_dc, left, top, &mut old_org);
+            let buffered = DrawItem {
+                control_type: item.control_type,
+                control_id: item.control_id,
+                item_id: item.item_id,
+                action: item.action,
+                state: item.state,
+                item: item.item,
+                dc: mem_dc,
+                rect: Rect {
+                    left,
+                    top,
+                    right: item.rect.right,
+                    bottom: item.rect.bottom,
+                },
+                data: item.data,
+            };
+            draw_button_inner(&buffered);
+            SetWindowOrgEx(mem_dc, old_org.x, old_org.y, null_mut());
+            BitBlt(item.dc, left, top, width, height, mem_dc, 0, 0, 0x00CC_0020);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+        } else {
+            if bmp != 0 {
+                DeleteObject(bmp);
+            }
+            if mem_dc != 0 {
+                DeleteDC(mem_dc);
+            }
+            draw_button_inner(item);
+        }
+    }
+    unsafe fn draw_button_inner(item: &DrawItem) {
         let id = item.control_id as usize;
         let navigation_caption = PAGE_NAVIGATION
             .iter()
@@ -4099,7 +4374,7 @@ mod win {
         let card = matches!(id, C_AUTHOR | C_UPDATE);
         let footer = card || id == C_ABOUT;
         let selected = id == active_navigation_id(ACTIVE_PAGE);
-        let primary = matches!(id, C_SAVE | M_CHECK | M_CF);
+        let primary = matches!(id, C_SAVE | M_CHECK | M_CF | M_GH_DL_START);
         let tertiary = id == C_DELETE;
         let hover = HOVERED_BUTTON == item.item;
         let pressed = item.state & 1 != 0;
@@ -4109,8 +4384,14 @@ mod win {
             &item.rect,
             if navigation || footer {
                 SIDEBAR_BRUSH
-            } else if matches!(id, C_DIAGNOSTICS_HISTORY | C_DIAGNOSTICS_COPY)
-                || C_RECOVERY_ACTION.contains(&id)
+            } else if matches!(
+                id,
+                C_DIAGNOSTICS_HISTORY
+                    | C_DIAGNOSTICS_COPY
+                    | M_GH_DL_START
+                    | M_GH_DL_COPY
+                    | M_GH_DL_OPEN
+            ) || C_RECOVERY_ACTION.contains(&id)
             {
                 CARD_BRUSH
             } else {
@@ -4368,6 +4649,7 @@ mod win {
                 if bar == 0 || (l != 0 && l != bar) {
                     return DefWindowProcW(h, m, w, l);
                 }
+                stop_scroll_animation(h);
                 let mut info = ScrollInfo {
                     size: size_of::<ScrollInfo>() as u32,
                     mask: 0x2 | 0x10,
@@ -4392,11 +4674,48 @@ mod win {
                     _ => SCROLL_OFFSET,
                 };
                 scroll_from_input(h, next);
+                SCROLL_TARGET = SCROLL_OFFSET;
                 0
             }
             WM_MOUSEWHEEL => {
                 let delta = ((w >> 16) as u16 as i16) as i32;
-                scroll_from_input(h, SCROLL_OFFSET - delta * scale_for_dpi(120, UI_DPI) / 120);
+                let max_scroll = max_scroll_offset(h);
+                if max_scroll == 0 {
+                    stop_scroll_animation(h);
+                    return 0;
+                }
+                if delta.abs() < 120 {
+                    if SCROLL_ANIMATING {
+                        SCROLL_ANIMATING = false;
+                        KillTimer(h, SMOOTH_SCROLL_TIMER);
+                    }
+                    WHEEL_ACCUM += delta * scale_for_dpi(84, UI_DPI);
+                    let step = WHEEL_ACCUM / 120;
+                    WHEEL_ACCUM %= 120;
+                    if step != 0 {
+                        let next = (SCROLL_OFFSET - step).clamp(0, max_scroll);
+                        scroll_from_input(h, next);
+                        SCROLL_TARGET = SCROLL_OFFSET;
+                    }
+                } else {
+                    WHEEL_ACCUM = 0;
+                    let base = if SCROLL_ANIMATING {
+                        SCROLL_TARGET
+                    } else {
+                        SCROLL_OFFSET
+                    };
+                    SCROLL_TARGET =
+                        (base - delta * scale_for_dpi(96, UI_DPI) / 120).clamp(0, max_scroll);
+                    if SCROLL_TARGET != SCROLL_OFFSET {
+                        if !SCROLL_ANIMATING {
+                            SCROLL_ANIMATING = true;
+                            SetTimer(h, SMOOTH_SCROLL_TIMER, SMOOTH_SCROLL_MS, null());
+                        }
+                        step_smooth_scroll(h);
+                    } else {
+                        stop_scroll_animation(h);
+                    }
+                }
                 0
             }
             WM_SETTINGCHANGE => {
@@ -4410,9 +4729,47 @@ mod win {
                 }
                 DefWindowProcW(h, m, w, l)
             }
-            WM_ERASEBKGND if !HIGH_CONTRAST => {
+            WM_ERASEBKGND if !HIGH_CONTRAST => 1,
+            WM_PAINT if !HIGH_CONTRAST => {
+                let mut paint: Paint = zeroed();
+                let dc = BeginPaint(h, &mut paint);
+                let left = paint.rect.left;
+                let top = paint.rect.top;
+                let width = paint.rect.right - left;
+                let height = paint.rect.bottom - top;
+                if width > 0 && height > 0 {
+                    let mem_dc = CreateCompatibleDC(dc);
+                    let bmp = if mem_dc != 0 {
+                        CreateCompatibleBitmap(dc, width, height)
+                    } else {
+                        0
+                    };
+                    if mem_dc != 0 && bmp != 0 {
+                        let old_bmp = SelectObject(mem_dc, bmp);
+                        let mut old_org: Point = zeroed();
+                        SetWindowOrgEx(mem_dc, left, top, &mut old_org);
+                        paint_background(h, mem_dc);
+                        SetWindowOrgEx(mem_dc, old_org.x, old_org.y, null_mut());
+                        BitBlt(dc, left, top, width, height, mem_dc, 0, 0, 0x00CC_0020);
+                        SelectObject(mem_dc, old_bmp);
+                        DeleteObject(bmp);
+                        DeleteDC(mem_dc);
+                    } else {
+                        if bmp != 0 {
+                            DeleteObject(bmp);
+                        }
+                        if mem_dc != 0 {
+                            DeleteDC(mem_dc);
+                        }
+                        paint_background(h, dc);
+                    }
+                }
+                EndPaint(h, &paint);
+                0
+            }
+            WM_PRINTCLIENT if !HIGH_CONTRAST => {
                 paint_background(h, w as Handle);
-                1
+                0
             }
             WM_DRAWITEM if !HIGH_CONTRAST && l != 0 => {
                 let item = &*(l as *const DrawItem);
@@ -4424,6 +4781,9 @@ mod win {
                         | C_NAV_DIAGNOSTICS
                         | C_NAV_CF
                         | M_CF
+                        | M_GH_DL_START
+                        | M_GH_DL_COPY
+                        | M_GH_DL_OPEN
                         | C_NAV_SETTINGS
                         | C_AUTHOR
                         | C_UPDATE
@@ -4458,6 +4818,8 @@ mod win {
                     id,
                     C_CF_SUBTITLE
                         | C_CF_NOTE
+                        | C_GH_DL_HINT
+                        | C_GH_DL_DETAIL
                         | C_SUBTITLE
                         | C_HINT_NETWORK
                         | C_HINT_PASSWORD
@@ -4479,6 +4841,8 @@ mod win {
                         | C_SETTINGS_TITLE
                         | C_CF_TITLE
                         | C_CF_SUBTITLE
+                        | C_CF_SCOPE_CF
+                        | C_CF_SCOPE_GH
                         | C_DIAGNOSTICS_TITLE
                         | C_FORM_SUBTITLE
                         | C_FOOTER
@@ -4525,9 +4889,15 @@ mod win {
                 CARD_BRUSH
             }
             WM_CTLCOLORBTN if !HIGH_CONTRAST => {
+                let id = GetDlgCtrlID(l as Handle) as usize;
                 SetTextColor(w as Handle, theme::TEXT_PRIMARY);
-                SetBkColor(w as Handle, theme::SURFACE);
-                CARD_BRUSH
+                if matches!(id, C_CF_SCOPE_CF | C_CF_SCOPE_GH) {
+                    SetBkColor(w as Handle, theme::BACKGROUND);
+                    BACKGROUND_BRUSH
+                } else {
+                    SetBkColor(w as Handle, theme::SURFACE);
+                    CARD_BRUSH
+                }
             }
             WM_CLOSE => {
                 SetWindowTextW(GetDlgItem(h, C_PASS as i32), wide("").as_ptr());
@@ -4541,6 +4911,7 @@ mod win {
             WM_DESTROY => {
                 super::update_notice::close();
                 KillTimer(h, 1);
+                stop_scroll_animation(h);
                 if let Some(app) = app() {
                     if app.tray_available.get() {
                         Shell_NotifyIconW(NIM_DELETE, &mut *app.tray.borrow_mut());
@@ -4551,6 +4922,10 @@ mod win {
                 0
             }
             WM_TIMER => {
+                if w == SMOOTH_SCROLL_TIMER {
+                    step_smooth_scroll(h);
+                    return 0;
+                }
                 if w == 1 {
                     if app().is_some_and(|app| poll_route_elevation(h, app)) {
                         return 0;
@@ -4561,9 +4936,7 @@ mod win {
                         }
                     }
                     refresh_status();
-                    if ACTIVE_PAGE == PAGE_CF && IsWindowVisible(h) != 0 {
-                        refresh_cf(h);
-                    }
+                    refresh_cf(h);
                     refresh_update_card(h);
                     if ACTIVE_PAGE == PAGE_DIAGNOSTICS && IsWindowVisible(h) != 0 {
                         if let Some(app) = app() {
@@ -4730,8 +5103,8 @@ mod win {
                     M_CF if notification == 0 => {
                         if crate::cf::enabled() || MessageBoxW(
                             h,
-                            wide("本次运行将启用临时代理脚本并暂停代理自动检测。遇到 FakeIP 时，会将待识别的域名交给 Cloudflare 加密 DNS 查询，不发送网页路径或内容。\n\n命中 Cloudflare 后会尝试通过 Wi-Fi 和以太网并行直连，可能绕过代理或 TUN，并消耗手机共享等计费流量。系统仍可能接管连接。\n\n如有本机 HTTP 代理，直连建连失败时回退至该代理，其他网站沿用原代理和例外设置。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
-                            wide("Cloudflare 动态优选").as_ptr(),
+                            wide("本次运行将启用临时代理脚本并暂停代理自动检测。针对勾选的 Cloudflare 与 GitHub 域名（不解密 TLS），遇到 FakeIP 或 GitHub 连接时，会向 Cloudflare（cloudflare-dns.com）及阿里公共 DNS（dns.alidns.com）加密查询域名解析，不发送网页路径或内容。\n\n命中目标后会尝试通过 Wi-Fi 和以太网并行直连，可能绕过代理或 TUN，并消耗手机共享等计费流量。系统仍可能接管连接。\n\n如有本机 HTTP 代理，直连建连失败时回退至该代理，其他网站沿用原代理和例外设置。\n\n关闭或正常退出后恢复设置。是否开启？").as_ptr(),
+                            wide("网络优选").as_ptr(),
                             0x124,
                         ) == 6 {
                             if let Err(e) = crate::cf::toggle() {
@@ -4739,6 +5112,87 @@ mod win {
                             }
                         }
                         refresh_cf(h);
+                    }
+                    id if notification == 0 && matches!(id, C_CF_SCOPE_CF | C_CF_SCOPE_GH) => {
+                        let cf_on =
+                            SendMessageW(GetDlgItem(h, C_CF_SCOPE_CF as i32), BM_GETCHECK, 0, 0)
+                                != 0;
+                        let gh_on =
+                            SendMessageW(GetDlgItem(h, C_CF_SCOPE_GH as i32), BM_GETCHECK, 0, 0)
+                                != 0;
+                        if let Err(e) = crate::cf::set_scope(cf_on, gh_on) {
+                            alert(h, &e);
+                        }
+                        refresh_cf(h);
+                    }
+                    M_GH_DL_START if notification == 0 => {
+                        if crate::github_dl::snapshot().active {
+                            crate::github_dl::cancel();
+                        } else {
+                            let url = text(h, C_GH_DL_URL);
+                            if let Err(e) = crate::github_dl::start(&url) {
+                                crate::github_dl::set_notice("无法开始下载", &e);
+                            }
+                        }
+                        refresh_cf(h);
+                    }
+                    M_GH_DL_COPY if notification == 0 => {
+                        let url = text(h, C_GH_DL_URL);
+                        match crate::github_dl::accelerated_command(&url) {
+                            Ok((cmd, note)) => {
+                                if is_preview_process() || copy_to_clipboard(h, &cmd) {
+                                    crate::github_dl::set_notice(&note, &cmd);
+                                } else {
+                                    crate::github_dl::set_notice(
+                                        "复制失败",
+                                        "无法写入系统剪贴板，请重试。",
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                crate::github_dl::set_notice("无法生成加速链接", &e);
+                            }
+                        }
+                        refresh_cf(h);
+                    }
+                    M_GH_DL_OPEN if notification == 0 => {
+                        if !is_preview_process() {
+                            let saved = crate::github_dl::snapshot()
+                                .saved_path
+                                .filter(|p| p.exists());
+                            if let Some(path) = saved {
+                                let arg = format!("/select,\"{}\"", path.display());
+                                if ShellExecuteW(
+                                    h,
+                                    wide("open").as_ptr(),
+                                    wide("explorer.exe").as_ptr(),
+                                    wide(&arg).as_ptr(),
+                                    null(),
+                                    1,
+                                ) <= 32
+                                {
+                                    alert(h, "无法打开文件所在目录。");
+                                }
+                            } else {
+                                match crate::github_dl::downloads_dir() {
+                                    Ok(dir) => {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        if ShellExecuteW(
+                                            h,
+                                            wide("open").as_ptr(),
+                                            wide(&dir.to_string_lossy()).as_ptr(),
+                                            null(),
+                                            null(),
+                                            1,
+                                        ) <= 32
+                                        {
+                                            alert(h, "无法打开下载目录。");
+                                        }
+                                    }
+                                    Err(e) => alert(h, &e),
+                                }
+                            }
+                        }
                     }
                     M_ANALYTICS => {
                         open_panel(h, PAGE_SETTINGS);
@@ -4852,7 +5306,7 @@ mod win {
             }
             let work_width = work_area.right - work_area.left;
             let work_height = work_area.bottom - work_area.top;
-            let window_style = 0x00ca0000;
+            let window_style = 0x00ca0000 | 0x0200_0000;
             let standard_width = scale_for_dpi(PanelWidth::STANDARD.width, UI_DPI);
             let mut frame = Rect {
                 left: 0,
@@ -5009,10 +5463,10 @@ mod win {
             );
             BUILD_PAGE = PAGE_CF;
             for (id, caption, x, y, width, height) in [
-                (C_CF_TITLE, "Cloudflare 动态优选", 192, 24, 544, 32),
+                (C_CF_TITLE, "网络优选与加速", 192, 24, 544, 32),
                 (
                     C_CF_SUBTITLE,
-                    "成功率按收到响应的连接计算，不代表网速提升幅度。",
+                    "优化率为同轮建连耗时降幅，不代表下载带宽同比提升；受阻域名自动走原代理。",
                     192,
                     60,
                     544,
@@ -5020,12 +5474,37 @@ mod win {
                 ),
                 (C_CF_LABEL, "优化状态", 216, 116, 252, 20),
                 (C_CF_STATE, "已关闭", 216, 142, 252, 36),
-                (C_CF_RATE_LABEL, "优选成功率", 500, 116, 212, 20),
+                (C_CF_RATE_LABEL, "优化率", 500, 116, 212, 20),
                 (C_CF_RATE, "—", 500, 142, 212, 36),
                 (C_CF_STATS, "", 216, 188, 496, 44),
-                (C_CF_SCOPE, "", 216, 340, 496, 26),
-                (C_CF_HELP, "", 216, 378, 496, 48),
-                (C_CF_NOTE, "", 216, 436, 496, 66),
+                (C_CF_SCOPE, "", 216, 336, 496, 26),
+                (C_CF_HELP, "", 216, 372, 496, 44),
+                (C_CF_NOTE, "", 216, 424, 496, 68),
+                (C_GH_DL_TITLE, "GitHub 下载加速", 216, 540, 496, 24),
+                (
+                    C_GH_DL_HINT,
+                    "支持 Release、源码包、Raw 文件或仓库地址，自动测速选镜像并多线程下载。",
+                    216,
+                    568,
+                    496,
+                    20,
+                ),
+                (
+                    C_GH_DL_STATUS,
+                    "就绪 · 文件将保存到「下载」目录。",
+                    216,
+                    698,
+                    496,
+                    20,
+                ),
+                (
+                    C_GH_DL_DETAIL,
+                    "粘贴链接后可直接多线程下载，或一键复制镜像链接 / git clone 命令。",
+                    216,
+                    722,
+                    496,
+                    32,
+                ),
             ] {
                 control(h, "STATIC", caption, 0, x, y, width, height, id);
             }
@@ -5039,6 +5518,79 @@ mod win {
                 144,
                 40,
                 M_CF,
+            );
+            control(
+                h,
+                "BUTTON",
+                "Cloudflare 优选",
+                WS_TABSTOP | 3 | 0x2000,
+                356,
+                265,
+                168,
+                22,
+                C_CF_SCOPE_CF,
+            );
+            control(
+                h,
+                "BUTTON",
+                "GitHub 访问优选",
+                WS_TABSTOP | 3 | 0x2000,
+                532,
+                265,
+                180,
+                22,
+                C_CF_SCOPE_GH,
+            );
+            control(
+                h,
+                "EDIT",
+                "",
+                WS_TABSTOP | 0x80,
+                228,
+                606,
+                472,
+                24,
+                C_GH_DL_URL,
+            );
+            SendMessageW(
+                GetDlgItem(h, C_GH_DL_URL as i32),
+                0x1501,
+                0,
+                wide("粘贴 GitHub 链接，如 https://github.com/owner/repo/releases/...").as_ptr()
+                    as isize,
+            );
+            control(
+                h,
+                "BUTTON",
+                "开始下载",
+                WS_TABSTOP | button_style,
+                216,
+                650,
+                124,
+                36,
+                M_GH_DL_START,
+            );
+            control(
+                h,
+                "BUTTON",
+                "复制加速链接",
+                WS_TABSTOP | button_style,
+                352,
+                650,
+                136,
+                36,
+                M_GH_DL_COPY,
+            );
+            control(
+                h,
+                "BUTTON",
+                "打开下载目录",
+                WS_TABSTOP | button_style,
+                500,
+                650,
+                120,
+                36,
+                M_GH_DL_OPEN,
             );
             BUILD_PAGE = PAGE_DIAGNOSTICS;
             control(
@@ -5492,6 +6044,7 @@ mod win {
             show_page(h, initial_page);
             SetTimer(h, 1, 1000, null());
             refresh_status();
+            refresh_cf(h);
             refresh_update_card(h);
             if first || !tray_available || std::env::args().any(|arg| arg == "--show") {
                 open_panel(h, initial_page);

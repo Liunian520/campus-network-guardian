@@ -3,6 +3,7 @@ use std::{
     io::{self, Read},
     mem::size_of,
     ptr::{null, null_mut},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Networking::WinHttp::*;
@@ -15,6 +16,7 @@ pub(crate) struct Response {
     pub content_range: Option<String>,
     pub content_length: Option<u64>,
     pub content_encoding: Option<String>,
+    pub content_type: Option<String>,
     pub reader: Box<dyn Read + Send>,
 }
 
@@ -131,11 +133,51 @@ impl Drop for Handle {
     }
 }
 
+struct DirectSession(Handle);
+
+// SAFETY: A shared WinHTTP session handle supports concurrent WinHttpConnect calls across threads.
+unsafe impl Sync for DirectSession {}
+
+static DIRECT_SESSION: OnceLock<Result<DirectSession, i32>> = OnceLock::new();
+
+fn direct_session() -> io::Result<*mut c_void> {
+    let entry = DIRECT_SESSION.get_or_init(|| {
+        let agent = wide("CampusNetworkGuardian/updates");
+        // SAFETY: `agent` is a NUL-terminated UTF-16 string and no callback is registered.
+        let raw = unsafe {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                null(),
+                null(),
+                0,
+            )
+        };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        let handle = Handle(raw);
+        let _ = handle.option(WINHTTP_OPTION_MAX_CONNS_PER_SERVER, 8);
+        Ok(DirectSession(handle))
+    });
+    match entry {
+        Ok(session) => Ok(session.0 .0),
+        Err(code) => Err(io::Error::from_raw_os_error(*code)),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SessionMode {
+    AutoProxy,
+    Direct,
+    DirectPooled,
+}
+
 struct Body {
     // Fields drop in declaration order, closing children before their parents.
     request: Handle,
     _connection: Handle,
-    _session: Handle,
+    _session: Option<Handle>,
     deadline: Instant,
 }
 
@@ -174,7 +216,52 @@ pub(crate) fn get(
     headers: &str,
     timeout: Duration,
 ) -> io::Result<Response> {
-    send(host, path, "GET", headers, &[], timeout, || Ok(()))
+    send(
+        host,
+        path,
+        "GET",
+        headers,
+        &[],
+        timeout,
+        SessionMode::AutoProxy,
+        || Ok(()),
+    )
+}
+
+pub(crate) fn get_direct(
+    host: &str,
+    path: &str,
+    headers: &str,
+    timeout: Duration,
+) -> io::Result<Response> {
+    send(
+        host,
+        path,
+        "GET",
+        headers,
+        &[],
+        timeout,
+        SessionMode::Direct,
+        || Ok(()),
+    )
+}
+
+pub(crate) fn get_direct_pooled(
+    host: &str,
+    path: &str,
+    headers: &str,
+    timeout: Duration,
+) -> io::Result<Response> {
+    send(
+        host,
+        path,
+        "GET",
+        headers,
+        &[],
+        timeout,
+        SessionMode::DirectPooled,
+        || Ok(()),
+    )
 }
 
 pub(crate) fn post<SendGuard>(
@@ -185,9 +272,19 @@ pub(crate) fn post<SendGuard>(
     timeout: Duration,
     before_send: impl FnOnce() -> io::Result<SendGuard>,
 ) -> io::Result<Response> {
-    send(host, path, "POST", headers, body, timeout, before_send)
+    send(
+        host,
+        path,
+        "POST",
+        headers,
+        body,
+        timeout,
+        SessionMode::AutoProxy,
+        before_send,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send<SendGuard>(
     host: &str,
     path: &str,
@@ -195,6 +292,7 @@ fn send<SendGuard>(
     headers: &str,
     body: &[u8],
     timeout: Duration,
+    mode: SessionMode,
     before_send: impl FnOnce() -> io::Result<SendGuard>,
 ) -> io::Result<Response> {
     let headers = wide(headers);
@@ -216,22 +314,47 @@ fn send<SendGuard>(
     // remain live through the synchronous send and receive calls. Owned handles
     // are released on every return path.
     unsafe {
-        let session = Handle::new(WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
-        check(WinHttpSetTimeouts(
-            session.0,
-            initial_timeout,
-            initial_timeout,
-            initial_timeout,
-            initial_timeout,
-        ))?;
+        let (owned_session, session_raw) = match mode {
+            SessionMode::AutoProxy => {
+                let s = Handle::new(WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    null(),
+                    null(),
+                    0,
+                ))?;
+                check(WinHttpSetTimeouts(
+                    s.0,
+                    initial_timeout,
+                    initial_timeout,
+                    initial_timeout,
+                    initial_timeout,
+                ))?;
+                let raw = s.0;
+                (Some(s), raw)
+            }
+            SessionMode::Direct => {
+                let s = Handle::new(WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    null(),
+                    null(),
+                    0,
+                ))?;
+                check(WinHttpSetTimeouts(
+                    s.0,
+                    initial_timeout,
+                    initial_timeout,
+                    initial_timeout,
+                    initial_timeout,
+                ))?;
+                let raw = s.0;
+                (Some(s), raw)
+            }
+            SessionMode::DirectPooled => (None, direct_session()?),
+        };
         let connection = Handle::new(WinHttpConnect(
-            session.0,
+            session_raw,
             host.as_ptr(),
             INTERNET_DEFAULT_HTTPS_PORT,
             0,
@@ -244,6 +367,13 @@ fn send<SendGuard>(
             null(),
             null(),
             WINHTTP_FLAG_SECURE,
+        ))?;
+        check(WinHttpSetTimeouts(
+            request.0,
+            initial_timeout,
+            initial_timeout,
+            initial_timeout,
+            initial_timeout,
         ))?;
         request.option(
             WINHTTP_OPTION_REDIRECT_POLICY,
@@ -295,6 +425,7 @@ fn send<SendGuard>(
         let location = request.header(WINHTTP_QUERY_LOCATION)?;
         let content_range = request.header(WINHTTP_QUERY_CONTENT_RANGE)?;
         let content_encoding = request.header(WINHTTP_QUERY_CONTENT_ENCODING)?;
+        let content_type = request.header(WINHTTP_QUERY_CONTENT_TYPE)?;
         let length_header = request.header(WINHTTP_QUERY_CONTENT_LENGTH)?;
         let content_length = content_length(length_header.as_deref())?;
         Ok(Response {
@@ -303,10 +434,11 @@ fn send<SendGuard>(
             content_range,
             content_length,
             content_encoding,
+            content_type,
             reader: Box::new(Body {
                 request,
                 _connection: connection,
-                _session: session,
+                _session: owned_session,
                 deadline,
             }),
         })
